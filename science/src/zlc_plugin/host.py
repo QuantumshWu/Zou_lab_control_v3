@@ -483,10 +483,12 @@ class _Description:
         return _Changing(self, tuned)
 
     def fields(self, adapter: Any, within: float | None) -> tuple[Any, ...]:
-        """Every tunable field of ``adapter``, each in its own unit, its instrument read again where that
-        takes less than ``within`` seconds (None: however long it takes)."""
+        """Every tunable field of ``adapter`` (one that has none answers none), each in its own unit, its instrument
+        read again where that takes less than ``within`` seconds (None: however long it takes)."""
 
         def read() -> tuple[Any, ...]:
+            if not tunable.is_tunable(adapter):
+                return ()
             return tuple(adapter.tunable_fields()) if self._read else tunable.refresh_tunable_fields(adapter, within)
         return self.answer(_FIELDS, read)
 
@@ -1068,10 +1070,6 @@ def _projected(project: Callable[[Any], dict[str, Any]], values: Any) -> dict[st
         raise _Invalid(error) from error
 
 
-def _tunable(adapter: object) -> bool:
-    return all(callable(getattr(adapter, name, None)) for name in capabilities.TUNABLE)
-
-
 def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
     # A prior Close/Init may have failed with its handle still owned here.
     # Release that exact handle before constructing another device.
@@ -1088,7 +1086,7 @@ def _open(instance: Instance, params: dict[str, Any]) -> dict[str, Any]:
         # What a draft query may call on it: the core refuses every other method then.
         # `narrates`: whether anything is its device log (v2 says so when not).
         # `snapshot`: whether it reports its configured state for an acquisition.
-        opened = {"state": "open", "tunable": _tunable(instance.adapter), "reads": list(capabilities.reads(instance.adapter)),
+        opened = {"state": "open", "tunable": tunable.is_tunable(instance.adapter), "reads": list(capabilities.reads(instance.adapter)),
                   "narrates": bool(declared.log_channels or instance.identity), "snapshot": tunable.reports_settings(instance.adapter)}
         instance.facts = device_info(instance.adapter)
         if instance.facts is not None:

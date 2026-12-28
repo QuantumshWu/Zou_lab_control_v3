@@ -22,6 +22,19 @@ from zlc_data.units import DEFAULT_UNITS, Scaled
 from .capabilities import TUNABLE, takes
 
 
+def is_tunable(device: object) -> bool:
+    """Whether ``device`` speaks the whole tunable quartet.
+
+    ``tunable_fields`` declares its knobs, ``tune`` moves one,
+    ``tunable_values`` reads them all and ``settings_provenance`` names the
+    session and epoch a reading belongs to.  A scan records the values, Device
+    Control checks the provenance and the host serves all four, so a device
+    with only part of the set has no knobs anywhere.
+    """
+
+    return all(callable(getattr(device, name, None)) for name in TUNABLE)
+
+
 def _converted(value: Any, source: str, target: str) -> float:
     """One device value between units, by the registry's own conversion.
 
@@ -136,7 +149,7 @@ def convert_tunable_value(device: Any, name: str, value: Any, source_unit: str, 
 
 def reports_settings(device: Any) -> bool:
     """Whether ``snapshot`` can answer for ``device`` (its open answer says so)."""
-    return callable(getattr(device, "snapshot", None)) or all(callable(getattr(device, name, None)) for name in TUNABLE)
+    return callable(getattr(device, "snapshot", None)) or is_tunable(device)
 
 
 def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float | None = None) -> Any:
@@ -155,7 +168,7 @@ def snapshot(device: Any, units: Mapping[str, str] | None = None, within: float 
     native = getattr(device, "snapshot", None)
     if callable(native):
         return in_units(device, native(within=within) if within is not None and takes(native, "within") else native(), units)
-    if all(callable(getattr(device, name, None)) for name in TUNABLE):
+    if is_tunable(device):
         values = dict(device.tunable_values())
         own = {field.metadata.name: field.metadata.unit for field in device.tunable_fields()
                if field.metadata.name in values and field.metadata.unit not in (None, "", "1")}
@@ -185,4 +198,4 @@ def in_units(device: Any, record: Any, units: Mapping[str, str] | None) -> Any:
     return {**record, "values": values, "units": recorded}
 
 
-__all__ = ["convert_step", "convert_tunable_field", "convert_tunable_value", "in_units", "read_tunable_in_unit", "refresh_tunable_fields", "reports_settings", "snapshot", "tune_in_unit"]
+__all__ = ["convert_step", "convert_tunable_field", "convert_tunable_value", "in_units", "is_tunable", "read_tunable_in_unit", "refresh_tunable_fields", "reports_settings", "snapshot", "tune_in_unit"]

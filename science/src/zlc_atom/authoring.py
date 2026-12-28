@@ -296,29 +296,10 @@ class TunableField:
         object.__setattr__(self, "dependency_group", group)
 
 
-def is_tunable(device: object) -> bool:
-    """Whether ``device`` speaks the whole tunable quartet.
-
-    ``tunable_fields`` declares its knobs, ``tune`` moves one,
-    ``tunable_values`` reads them all and ``settings_provenance`` names the
-    session and epoch a reading belongs to -- the surface ``RfSource``
-    spells out in ``devices/rf/contract.py``.  A scan records the values,
-    Device Control checks the provenance and the bench fabric serves all
-    four, so a device with only part of the set is tunable nowhere: five
-    separately spelled checks used to offer it as a scan axis, then raise
-    on its Control page.
-    """
-
-    return all(
-        callable(getattr(device, name, None))
-        for name in ("tunable_fields", "tune", "tunable_values", "settings_provenance")
-    )
-
-
-# Reading and tuning a knob in an operator's unit is the SDK's (its `fields`
-# and `tune` ops serve Device Control); the package speaks the same calls.
+# Which device has knobs, and reading and tuning one in an operator's unit, is the SDK's
+# (its `fields` and `tune` ops serve Device Control); the package speaks the same calls.
 from zlc_plugin.tunable import (  # noqa: E402
-    convert_tunable_value, read_tunable_in_unit, refresh_tunable_fields, tune_in_unit,
+    convert_tunable_value, is_tunable, read_tunable_in_unit, refresh_tunable_fields, tune_in_unit,
 )
 
 

@@ -170,6 +170,10 @@ class Description(unittest.TestCase):
         convert()
         self.assertEqual(self.source.conversions, 2)
 
+    def test_a_device_without_knobs_has_no_fields(self):
+        self.instance.adapter = object()
+        self.assertEqual(self.ask('fields', {}), [])
+
     def test_device_control_refresh_reads_the_instrument_again(self):
         self.ask('fields', {})
         self.ask('spi', {'method': 'tunable_fields', 'args': [], 'kwargs': {}})
