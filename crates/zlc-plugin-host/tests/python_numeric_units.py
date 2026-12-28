@@ -55,6 +55,13 @@ class NumericUnits(unittest.TestCase):
         self.assertEqual(tune_in_unit(device, 'frequency', 180, 'MHz'), 179.9999999997)
         self.assertEqual(read_tunable_in_unit(device, 'frequency', 'MHz').metadata.step, 1.2345678901234566e-7)
 
+    def test_a_reading_is_a_finite_float_whatever_number_the_driver_gave(self):
+        self.assertIs(type(field(current=1000).current), float)
+        self.assertIsNone(field(current=None).current)
+        self.assertEqual(field(current=3e8).current, 3e8)  # past what may be commanded: shown as it is
+        with self.assertRaisesRegex(ValueError, 'Frequency must be finite'):
+            field(current=float('nan'))
+
     def test_nonlinear_display_has_no_constant_step_and_does_not_convert_zero(self):
         entry = TunableField(AuthoringField('power', 'float', 'Power', 1.0,
             minimum=0.1, maximum=100.0, step=0.1, unit='mW'), 1.0, True, ('power',))
