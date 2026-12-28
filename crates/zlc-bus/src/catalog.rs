@@ -177,7 +177,7 @@ pub struct WaitFor {
     pub timeout_seconds: Option<Timeout>,
 }
 
-/// Already-decided commands, run in order.
+/// Already-decided calls, made in order.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
@@ -1225,7 +1225,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!(Calls "wait_for", WaitFor, true,
         "Re-read a read command until one field of its reply equals a value: that reply as `result`, or the last one with timed_out."),
     command!(Calls "batch", Batch, false,
-        "Run already-decided commands in order (at most 16); stops at the first that is refused or fails, that timed_out, whose wait has not reached what it is for, or that is not as its `expect`; earlier effects stay."),
+        "Make already-decided calls in order (at most 16); stops at the first that is refused or fails, that timed_out, whose wait has not reached what it is for, or that is not as its `expect`; earlier effects stay."),
     command!("close_experiment", CloseExperiment, control, false,
         "Close the experiment as the window's close button does: stop every run, close the devices, end the program."),
     command!("show_window", ShowWindow, control, false,
@@ -1402,8 +1402,8 @@ pub fn instructions() -> String {
          program that needs a signal's data whole reads the file read_signal {path} writes (guide files).\n\
          A reply is how the command came out: the run that began or why none did, a draft's issues, each device's \
          state; timed_out when it still goes on after 30 s. A run goes on after its Start: wait {node, until}. Never \
-         replay an uncertain Start, Fire or Apply: read get_state first. batch runs already-decided steps and stops \
-         at the first that did not come about. stop_all is never refused.")
+         replay an uncertain Start, Fire or Apply: read get_state first. batch {calls: [{tool, arguments}]} makes \
+         already-decided calls in order and stops at the first that did not come about. stop_all is never refused.")
 }
 
 #[cfg(test)]

@@ -27,8 +27,8 @@ Replies. A command's reply is how it came out: a Start's is the run that began, 
 `issues` that keep the node from starting; an Apply's, each device's state. An error did not come about, and says why.
 What takes longer than 30 s is answered then with `timed_out: true` and goes on: `get_state` tells the rest. A run
 goes on after its Start: `wait {node, until}`. When a reply is lost, read the state before doing anything again;
-never repeat a Start, Fire or Apply on a guess. `batch` runs steps you have already decided, in order, and stops at
-the first that did not come about.
+never repeat a Start, Fire or Apply on a guess. `batch {calls: [{tool, arguments}]}` makes calls you have already
+decided, in order, and stops at the first that did not come about.
 
 What you read is of the run started last. Asked before that has published anything, a read is answered once it has.
 When what it gives is or may be of a run before all the same, the reply's `note` says why: the last ended without any,
