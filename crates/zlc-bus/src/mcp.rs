@@ -232,22 +232,27 @@ const CALL_SECONDS: u64 = catalog::WAIT_SECONDS as u64 + 60;
 /// How `client` is told of this program.
 pub fn client_config(client: &str) -> Result<String, String> {
     let command = std::env::current_exe().map_err(|error| error.to_string())?;
-    let folder = checkout::local_named().map(std::path::absolute).transpose().map_err(|error| error.to_string())?;
-    registration(client, &command, folder.as_deref())
+    registration(client, &command, named_folder()?.as_deref())
 }
+
+/// The zlc-mcp at `command` as the entry of a list of `mcpServers`, for the programs that this one is of.
+pub fn server(command: &Path) -> Result<Value, String> { Ok(entry(command, named_folder()?.as_deref())) }
+
+fn named_folder() -> Result<Option<PathBuf>, String> { checkout::local_named().map(std::path::absolute).transpose().map_err(|error| error.to_string()) }
 
 /// `folder`: the runtime folder of the programs it is for, where that is not its checkout's: a client starts it with no
 /// more than it has been told.
+fn entry(command: &Path, folder: Option<&Path>) -> Value {
+    let mut server = json!({"type": "stdio", "command": command.display().to_string(), "args": []});
+    if let Some(folder) = folder { server["env"] = json!({"ZLC_V3_LOCAL": folder.display().to_string()}); }
+    server
+}
+
 fn registration(client: &str, command: &Path, folder: Option<&Path>) -> Result<String, String> {
-    let (command, folder) = (command.display().to_string(), folder.map(|folder| folder.display().to_string()));
     match client {
-        "claude" => {
-            let mut server = json!({"type": "stdio", "command": command, "args": []});
-            if let Some(folder) = folder { server["env"] = json!({"ZLC_V3_LOCAL": folder}); }
-            Ok(serde_json::to_string_pretty(&json!({"mcpServers": {"zlc": server}})).unwrap())
-        }
-        "codex" => Ok(format!("[mcp_servers.zlc]\ncommand = {}\nargs = []\ntool_timeout_sec = {CALL_SECONDS}\n{}", Value::from(command),
-            folder.map(|folder| format!("env = {{ ZLC_V3_LOCAL = {} }}\n", Value::from(folder))).unwrap_or_default())),
+        "claude" => Ok(serde_json::to_string_pretty(&json!({"mcpServers": {"zlc": entry(command, folder)}})).unwrap()),
+        "codex" => Ok(format!("[mcp_servers.zlc]\ncommand = {}\nargs = []\ntool_timeout_sec = {CALL_SECONDS}\n{}", Value::from(command.display().to_string()),
+            folder.map(|folder| format!("env = {{ ZLC_V3_LOCAL = {} }}\n", Value::from(folder.display().to_string()))).unwrap_or_default())),
         _ => Err("client is claude or codex".into()),
     }
 }

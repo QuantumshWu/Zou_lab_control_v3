@@ -22,6 +22,7 @@ mod pulse_host;
 mod port_restart;
 mod bench;
 mod share;
+mod labtwin;
 mod slm_host;
 mod readers;
 mod plugin_services;
@@ -849,8 +850,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     // What Stop all drives safe: the pulse board and every open device's outputs.
     let safe_actions = zlc_core::control::SafeActions::new();
     accepted["share"] = share.state();
-    // What AI clients may do, and what one last changed: for the operator (Devices window).
-    accepted["clients"] = json!({"operate": clients_operate.load(Ordering::Acquire), "last": null});
+    // What AI clients may do, what one last changed, and the ZLC that LabTwin's robots have: for the operator (Devices window).
+    accepted["clients"] = json!({"operate": clients_operate.load(Ordering::Acquire), "last": null, "labtwin": labtwin::state()});
     // Device plugins run in their own processes; the core holds no interpreter.
     // Their Python is the checkout's science environment (ZLC_PLUGIN_PYTHON overrides),
     // its environment set by the host: started from Explorer, nothing else is needed.
@@ -985,6 +986,11 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             match event {
                 Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                     if let Some(kind) = windows.kind_of(window_id) { let _ = self_proxy.send_event(AppEvent::CloseWindow(kind)); }
+                }
+                // LabTwin's list is written by others too: the operator who comes to the Devices window is shown it as it stands.
+                Event::WindowEvent { window_id, event: WindowEvent::Focused(true), .. } if windows.kind_of(window_id) == Some(windows::Kind::Devices) => {
+                    let listed = labtwin::state();
+                    if accepted["clients"]["labtwin"] != listed { accepted["clients"]["labtwin"] = listed; presentation.mark(present::Owner::Live); }
                 }
                 Event::UserEvent(AppEvent::CloseWindow(kind)) => {
                     let window = kind.title();
@@ -1164,6 +1170,13 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                         clients_operate.store(operate, Ordering::Release);
                         accepted["clients"]["operate"] = json!(operate);
                         presentation.reply(Reply::to(&command["id"], Ok(Value::Null)));
+                        return Ok(());
+                    }
+                    if action == "register_with_labtwin" {
+                        // The operator's alone, as the switch is.
+                        let outcome = labtwin::register(command["registered"] == true);
+                        accepted["clients"]["labtwin"] = labtwin::state();
+                        presentation.reply(Reply::to(&command["id"], outcome.map(|()| Value::Null)));
                         return Ok(());
                     }
                     if matches!(action.as_str(), "share_start" | "share_stop" | "share_decide") {
