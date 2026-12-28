@@ -154,6 +154,16 @@ else: raise AssertionError("conversion bypassed native service")
             self.assertEqual(DEFAULT_UNITS.convert_decimal("0.1", "Vpp", "Vpp"), Decimal("0.1"))
             with self.assertRaises(UnitError):
                 DEFAULT_UNITS.convert_decimal(float("nan"), "Vpp", "Vpp")
+        asked, ask = [], DEFAULT_UNITS._call
+        with mock.patch.object(DEFAULT_UNITS, "_call", side_effect=lambda operation, **params: asked.append(operation) or ask(operation, **params)):
+            self.assertEqual(DEFAULT_UNITS.convert_decimals([Decimal("0.1799999999997"), .043, 2], "Vpp", "mVpp"),
+                             [Decimal("179.9999999997"), Decimal("43"), Decimal("2000")])
+            self.assertEqual(DEFAULT_UNITS.convert_decimals([], "Vpp", "mVpp"), [])
+            self.assertEqual(asked.count("units.decimal"), 1, "a group is one question, and none at all is none")
+            with self.assertRaises(UnitError):
+                DEFAULT_UNITS.convert_decimals([1., float("nan")], "Vpp", "mVpp")
+            with self.assertRaises(UnitError):
+                DEFAULT_UNITS.convert_decimals([1., 0.], "W", "dBm")
         self.assertEqual(parse_quantity("0.1 ns", "s"), 1e-10)
         self.assertEqual(parse_quantity("5m", "s"), .005)
         self.assertEqual(parse_quantity("2G", "Hz"), 2e9)

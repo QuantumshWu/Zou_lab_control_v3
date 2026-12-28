@@ -576,15 +576,21 @@ class UnitRegistry:
     def convert(self, values: ArrayLike, source: UnitLike, target: UnitLike) -> NDArray[np.generic]:
         return self.resolve(source).convert_value_to(values, self.resolve(target))
 
-    def convert_decimal(self, value: object, source: UnitLike, target: UnitLike) -> Decimal:
-        number = value if isinstance(value, Decimal) else decimal_of(value)
-        if number is None or not number.is_finite():
+    def convert_decimals(self, values: Iterable[object], source: UnitLike, target: UnitLike) -> list[Decimal]:
+        """Each of ``values`` exactly, however many they are in one question of the core."""
+
+        numbers = [value if isinstance(value, Decimal) else decimal_of(value) for value in values]
+        if any(number is None or not number.is_finite() for number in numbers):
             raise UnitError("unit conversion requires a finite scalar")
         with self._lock:
             source, target = self.resolve(source), self.resolve(target)
-            if source == target:
-                return number
-            return Decimal(self._call("units.decimal", value=str(number), source=_unit_tree(source), target=_unit_tree(target)))
+            if source == target or not numbers:
+                return numbers
+            return [Decimal(text) for text in self._call("units.decimal", values=[str(number) for number in numbers],
+                                                         source=_unit_tree(source), target=_unit_tree(target))]
+
+    def convert_decimal(self, value: object, source: UnitLike, target: UnitLike) -> Decimal:
+        return self.convert_decimals((value,), source, target)[0]
 
     def inverse_for(self, unit: UnitLike) -> Unit | None:
         with self._lock:

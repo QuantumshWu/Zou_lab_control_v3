@@ -297,11 +297,18 @@ class SuinTfg2934a(unittest.TestCase):
             self.shown(source)
             self.assertEqual(asked, [])
             self.assertEqual(said(), first)
-        (power,) = [port for port in first['ports'] if port['leaf'] == 'ch1_power']
-        prefixes = [symbol for symbol, family in power['families'].items() if symbol != family]
-        self.assertEqual(sorted(power['limits']), sorted(power['currents']))
-        self.assertEqual(asked.count('units.convert'), 4 + len(prefixes))
-        self.assertEqual(asked.count('units.decimal'), 0)
+            (power,) = [port for port in first['ports'] if port['leaf'] == 'ch1_power']
+            prefixes = [symbol for symbol, family in power['families'].items() if symbol != family]
+            self.assertEqual(sorted(power['limits']), sorted(power['currents']))
+            self.assertEqual(asked.count('units.convert'), 4 + len(prefixes))
+            self.assertEqual(asked.count('units.decimal'), 0)
+            # Kept in another prefix of the instrument's own unit, a channel is asked about its reading, its edges, and
+            # the three of them once a unit its law reaches (dBm, W, Vrms).
+            source.units = {f'{channel}_power': 'mVpp' for channel in source.CHANNELS}
+            said()
+            asked.clear()
+            said()
+            self.assertEqual(asked.count('units.decimal'), 4 * (1 + 1 + 3))
 
     def test_an_amplitude_the_instrument_limits_is_what_it_says(self):
         for driver, messages in ((SuinTfg2934aRfSource, 1 + 2 + 1), (Prompt, 2)):  # told again apart; and its unit

@@ -70,6 +70,8 @@ pub fn dispatch(op:&str,args:&Value,read:&dyn Fn(&Value)->Result<Tensor>,write:&
         registry.register(unit(&args["unit"])?,args["replace"]==true).map_err(|e|e.to_string())?;
         return Ok(json!({"units":registry.definitions().iter().map(|u|tree(u)).collect::<Vec<_>>()}));
     }
+    let decimals=|v:&Value|->Result<Vec<Decimal>> {v.as_array().ok_or("unit values must be decimal texts")?.iter()
+        .map(|v|v.as_str().and_then(Decimal::parse).ok_or("a unit value is not a decimal".to_owned())).collect()};
     let resolve=|v:&Value|->Result<Arc<Unit>> { if let Some(text)=v.as_str(){registry.resolve(text).map_err(|e|e.to_string())}else{unit(v).map(Arc::new)} };
     let answer=match op {
         "units.parse"=>{
@@ -79,8 +81,7 @@ pub fn dispatch(op:&str,args:&Value,read:&dyn Fn(&Value)->Result<Tensor>,write:&
         },
         "units.prefix"=>{
             let u=resolve(&args["unit"])?;
-            let values=args["values"].as_array().ok_or("prefix values must be decimal texts")?.iter().map(|v|v.as_str().and_then(Decimal::parse).ok_or("prefix value is not a decimal".to_owned())).collect::<Result<Vec<_>>>()?;
-            json!(zlc_core::units::prefix_for_decimals(&values,&u).exponent)
+            json!(zlc_core::units::prefix_for_decimals(&decimals(&args["values"])?,&u).exponent)
         },
         "units.format"=>{
             let u=resolve(&args["unit"])?;let value=Decimal::parse(args["value"].as_str().ok_or("quantity value must be decimal text")?).ok_or("quantity value is not decimal")?;
@@ -102,9 +103,9 @@ pub fn dispatch(op:&str,args:&Value,read:&dyn Fn(&Value)->Result<Tensor>,write:&
         "units.inverse_symbol"=>json!(registry.inverse_symbol(resolve(&args["unit"])?.as_ref())),
         "units.choices"=>json!(registry.display_choices(resolve(&args["unit"])?.as_ref()).map_err(|e|e.to_string())?),
         "units.decimal"=> {
-            let number=Decimal::parse(args["value"].as_str().ok_or("decimal value must be text")?).ok_or("unit conversion requires a finite scalar")?;
-            let converted=registry.convert_decimal(&number,resolve(&args["source"])?.as_ref(),resolve(&args["target"])?.as_ref()).map_err(|e|e.to_string())?;
-            json!(converted.to_sci_string())
+            let(source,target)=(resolve(&args["source"])?,resolve(&args["target"])?);
+            json!(decimals(&args["values"])?.iter().map(|number|registry.convert_decimal(number,&source,&target).map(|number|number.to_sci_string()).map_err(|e|e.to_string()))
+                .collect::<Result<Vec<_>>>()?)
         },
         _=>return Err(format!("unknown unit operation {op}")),
     };
