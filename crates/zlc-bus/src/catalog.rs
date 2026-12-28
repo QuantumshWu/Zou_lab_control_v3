@@ -1307,7 +1307,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("revert_node", NodeRef, control, false, "Make a running node's draft its running configuration again."),
     command!("estimate_node", NodeRef, read, false, "The node type's estimate of a run with this draft (duration, shots), when it gives one."),
     command!("start_node", StartNode, control, false,
-        "Start (or restart) a node: claims its devices, starts its run; a processor follows its source. Answers with the run that began, or why none did. Task runs get a run directory."),
+        "Start (or restart) a node: stops the run that holds a device it needs, whoever started that, and starts its own; a processor follows its source. Answers with the run that began, or why none did. Task runs get a run directory."),
     command!("stop_node", NodeRef, control, false, "Stop a node's run; answers when it has ended (what it published is kept, sealed). Never refused."),
     command!("remove_node", NodeRef, control, false, "Remove a node; a running one stops first."),
     command!("answer_request", AnswerRequest, control, false, "Answer the operator request a running node is waiting on."),
