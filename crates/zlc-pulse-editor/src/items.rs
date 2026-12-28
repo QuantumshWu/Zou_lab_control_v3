@@ -14,8 +14,8 @@ pub type Item = (String, String);
 /// `"<bracket id>:start"` or `":end"`.
 pub fn bracket_post_key(bracket_id: &str, side: &str) -> String { format!("{bracket_id}:{side}") }
 
-/// The bracket id of a post key (`key.rpartition(":")[0]`).
-pub fn post_bracket(key: &str) -> &str { key.rsplit_once(':').map_or("", |(id, _)| id) }
+/// The bracket id of a post key; one that names no side is the bracket's own.
+pub fn post_bracket(key: &str) -> &str { key.rsplit_once(':').map_or(key, |(id, _)| id) }
 
 /// Half-open period gaps of one bracket's inclusive endpoints.
 pub fn bracket_gap_bounds(period_ids: &[&str], start: Option<&str>, end: Option<&str>) -> (usize, usize) {

@@ -7,7 +7,7 @@ use zlc_core::pyfmt::format_g;
 
 use crate::binding::{field_label, normalize_binding_values, pulse_field_value, replace_pulse_field, resolve_subpulse_sources, tick_in, ticks_per};
 use crate::domain::{Grid, Ties, WHOLE};
-use crate::error::{Error, Kind, Result, value_error};
+use crate::error::{Error, Kind, Result, repr, value_error};
 use crate::model::{FieldKind, FieldRef, MAXIMUM_REPEAT_COUNT, MINIMUM_BRACKET_COUNT, Sequence, Source};
 use crate::num::Num;
 use crate::wire::StreamerParams;
@@ -222,6 +222,7 @@ pub fn scan_table_for(sequence: &Sequence, table: &ScanTable) -> Result<(Sequenc
 /// `scan_table_template(kind, columns)`: starter Python that builds one table
 /// (`columns` per field, or a `grid` of every combination).
 pub fn scan_table_template(kind: &str, columns: &[ScanColumnSpec]) -> Result<String> {
+    if !["columns", "grid"].contains(&kind) { return value_error(format!("a scan template is 'columns' or 'grid', not {}", repr(kind))); }
     if columns.is_empty() { return value_error("a scan template needs at least one bound field; bind one first"); }
     let g = |value: f64| format_g(value, 6);
     let sweep = |spec: &ScanColumnSpec, size: &str| {
