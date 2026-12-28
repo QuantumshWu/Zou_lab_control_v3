@@ -444,7 +444,7 @@ pub struct Wait {
     pub node: Option<String>,
     /// completed (default), ready, or request: it asks the operator.
     pub until: Option<RunMilestone>,
-    /// This run of the node (e.g. "calibration#2"), whichever it has had since.
+    /// This one run (e.g. "calibration#2"), whichever its node has had since; it needs no node beside it.
     pub run: Option<String>,
     pub timeout_seconds: Option<Timeout>,
 }

@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(workbench.list_runs(Some("seamless_scan")).collect::<Vec<_>>(), runs[1..]);
         assert_eq!(workbench.get_run("seamless_scan#1").unwrap()["record"]["status"], record["status"]);
         assert!(workbench.get_run("seamless_scan#2").is_none());
+        assert_eq!(["seamless_scan#1", "seamless_scan#2"].map(|run| workbench.node_of(run)), [Some("seamless_scan"), None]);
     }
 
     /// A scan's device axes: the editor is offered the bench's tunable devices; a Start

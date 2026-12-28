@@ -475,17 +475,19 @@ fn settled(run: &Value, until: RunMilestone) -> bool {
     reached(run, until) || matches!(run["state"].as_str(), Some("completed" | "stopped" | "failed")) || run["request"].is_object()
 }
 
-/// The wait a call asks for: of a node, on the board that holds it.
+/// The wait a call asks for: of a node, on the board that holds it; the one whose run is named, as its record says.
 pub fn waiter(call: &RemoteCall, boards: &[Board], runtime: &Runtime) -> Result<Waiter, String> {
     let asked: Wait = serde_json::from_value(call.params.clone()).map_err(|error| error.to_string())?;
-    if asked.node.is_none() && asked.run.is_some() { return Err("run names one run of node; give node too".into()); }
-    if asked.node.is_none() && asked.signal.is_none() { return Err("wait needs node and/or signal".into()); }
+    let on = |whose: &dyn Fn(&Workbench) -> Option<String>| boards.iter().find_map(|board| Some((&board.window, board.nodes?, whose(board.nodes?)?)));
+    let on = match (&asked.node, &asked.run) {
+        (Some(node), _) => Some(on(&|nodes| nodes.has_node(node).then(|| node.clone())).ok_or_else(|| no_node(node))?),
+        (None, Some(run)) => Some(on(&|nodes| nodes.node_of(run).map(str::to_owned)).ok_or_else(|| no_run(run))?),
+        (None, None) if asked.signal.is_none() => return Err("wait needs a node, a run or a signal".into()),
+        (None, None) => None,
+    };
     // What is held up is owed all the same: who asks is told why it does not come.
     let known = known(boards, &|_| None);
-    let node = asked.node.map(|node| {
-        let (window, nodes) = boards.iter().find_map(|board| Some((&board.window, board.nodes.filter(|nodes| nodes.has_node(&node))?))).ok_or_else(|| no_node(&node))?;
-        Ok::<_, String>((window.clone(), nodes.due(&node, asked.run.as_deref(), runtime, &known)?, asked.until.unwrap_or_default()))
-    }).transpose()?;
+    let node = on.map(|(window, nodes, node)| Ok::<_, String>((window.clone(), nodes.due(&node, asked.run.as_deref(), runtime, &known)?, asked.until.unwrap_or_default()))).transpose()?;
     let signal = asked.signal.map(|signal| there(&signal, boards, &known, runtime).then(|| runtime.newest(&signal)).ok_or_else(|| no_signal(&signal)).map(|newest| (signal, newest))).transpose()?;
     Ok(Waiter { signal, node, until: Instant::now() + asked.timeout_seconds.unwrap_or_default().0, reply: call.reply.clone() })
 }
@@ -590,11 +592,12 @@ pub fn list_runs<'a>(workbenches: impl Iterator<Item = &'a Workbench>, params: &
 /// `get_run`: the run named, whole, of whichever workbench.
 pub fn get_run<'a>(mut workbenches: impl Iterator<Item = &'a Workbench>, params: &Value) -> Result<Value, String> {
     let asked: RunRef = serde_json::from_value(params.clone()).map_err(|error| error.to_string())?;
-    workbenches.find_map(|workbench| workbench.get_run(&asked.run)).ok_or_else(|| format!("No run {:?} in this session (list_runs names them)", asked.run))
+    workbenches.find_map(|workbench| workbench.get_run(&asked.run)).ok_or_else(|| no_run(&asked.run))
 }
 
 fn no_signal(named: &str) -> String { format!("No signal {named:?} (list_signals names the signals)") }
 fn no_node(named: &str) -> String { NODES.none(named) }
+fn no_run(named: &str) -> String { format!("No run {named:?} in this session (list_runs names them)") }
 pub fn no_panel(named: &str) -> String { PANELS.none(named) }
 
 pub use zlc_plot::host::png;
@@ -742,7 +745,7 @@ mod tests {
             (json!({"state": "stopped", "ready": true, "request": null}), [no; 3]), (json!({"state": "failed", "ready": false, "request": null}), [no; 3]),
             (json!({"state": "completed", "ready": true, "request": null}), [no, no, yes])] { assert_eq!(as_it_is(run.clone()), told, "{run}"); }
         // What no board has is refused, as get_state refuses it; nor is there a wait for nothing.
-        for (params, refused) in [(json!({"node": "gone"}), &*no_node("gone")), (json!({}), "wait needs node and/or signal"), (json!({"signal": "x", "run": "camera#1"}), "run names one run of node; give node too")] {
+        for (params, refused) in [(json!({"node": "gone"}), &*no_node("gone")), (json!({}), "wait needs a node, a run or a signal"), (json!({"run": "camera#1"}), &*no_run("camera#1"))] {
             assert_eq!(ask(params, &[board(&json!({}))], &Runtime::new()).0.err().unwrap(), refused);
         }
     }

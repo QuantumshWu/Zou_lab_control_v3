@@ -502,8 +502,8 @@ asks as the Edit page does, Overwrite sending `save_as {path, overwrite: true}`.
 without `overwrite: true` is refused naming every file there.
 
 ### 4.5 `wait` (extended)
-`wait {node, until: "completed" | "ready" | "request", run?, timeout_seconds}` answers when
-that node's run reaches it (immediately if it already has) with its `RunRow`, and with
+`wait {node or run, until: "completed" | "ready" | "request", timeout_seconds}` answers when
+that run, or that node's, reaches it (immediately if it already has) with its `RunRow`, and with
 `reached` false once it has ended otherwise or asks the operator. Which run that is, numbers say (`Workbench::due`): the
 one named; of a Start under way, the one it comes to; of a processor that follows its source, the first made of all there
 was of that as it was asked, what was owed with it (`Runtime::moment`: a Start its source had been given counts), which
