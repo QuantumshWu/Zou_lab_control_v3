@@ -113,8 +113,12 @@ export type DeviceRow = {
   };
 };
 
-/** AI clients (the `clients` section): whether they may operate or only look, and what one last changed. */
-export type Clients = { operate: boolean; last: { client: string; command: string; of: string | null; at: string } | null };
+/** AI clients (the `clients` section): whether they may operate or only look, what one last changed, and the zlc-mcp that
+ * LabTwin's robots have, whether it is this ZLC's, or why LabTwin's list cannot be read (null: no LabTwin here). */
+export type Clients = {
+  operate: boolean; last: { client: string; command: string; of: string | null; at: string } | null;
+  labtwin: { registered: string | null; own: boolean; error: string | null } | null;
+};
 
 /** Browser sharing (the `share` section): where browsers watch, and who asks or watches. */
 export type Share = {

@@ -93,6 +93,12 @@ its standard input and output; `zlc-mcp --client-config claude` (or `codex`) pri
 is told to. That is done once: zlc-mcp needs no experiment running, offers the same tools
 whichever runs, and keeps nothing from one call to the next.
 
+LabTwin's robots have the MCP servers of a computer from a list of LabTwin's own,
+`%LOCALAPPDATA%\LabTwin\mcp.json` (`mcpServers`, as other clients have them). Where there is a LabTwin, the
+Device Manager's AI clients card says which ZLC is in it: **Register** puts this checkout's zlc-mcp there, in the
+place of any other, and **Remove** takes it out. Nothing else in the list changes, and one that cannot be
+understood is left as it is, the card saying why (`crates/zlc-desktop/src/labtwin.rs`).
+
 A call reaches the program through its door (`crates/zlc-bus/src/door.rs`), the named pipe
 `\\.\pipe\zou-lab-control.<folder>.<kind>.<process number>`. It is there while the program is, for this
 Windows user on this computer alone; there is no port, no token and no file about what runs.

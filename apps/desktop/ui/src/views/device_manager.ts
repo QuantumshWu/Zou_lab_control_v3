@@ -171,6 +171,9 @@ export class DeviceManagerView implements View {
   private clients: GroupBox;
   private clientsOperate: HTMLButtonElement;
   private clientsLast = elided("", "note");
+  private labtwin = element("div", "list-row");
+  private labtwinDetail = elided("", "note list-detail");
+  private labtwinButton: Button;
   private sharing: GroupBox;
   private shareButton: Button;
   private shareAddress = element("input");
@@ -199,7 +202,15 @@ export class DeviceManagerView implements View {
       on ? "Letting AI clients operate…" : "Letting AI clients look only…"), "May operate");
     this.clientsOperate.title = "On: AI clients may change the instrument, as you do. Off: they may only look at it.";
     this.clients = new GroupBox("AI clients", [this.clientsOperate]);
-    this.clients.body.append(this.clientsLast);
+    // LabTwin: the ZLC its robots have, and the button that puts this one there or takes it away.
+    this.labtwinButton = command("Register", () => {
+      const registered = !(this.ctx.latest.clients as Clients).labtwin?.own;
+      ctx.transport.send({ action: "register_with_labtwin", registered }, registered ? "Registering this ZLC with LabTwin…" : "Removing ZLC from LabTwin…");
+    }, { words: ["Register", "Remove"], title: "LabTwin's robots can use the ZLC that is registered with it." });
+    const labtwin = element("div", "list-identity");
+    labtwin.append(elided("LabTwin", "list-title"), this.labtwinDetail);
+    this.labtwin.append(labtwin, this.labtwinButton.root);
+    this.clients.body.append(this.clientsLast, this.labtwin);
     // v2's Browser sharing card: Start/Stop, the address to open, and every browser to Allow or Reject.
     this.shareButton = command("Start sharing", () => {
       const active = (this.ctx.latest.share as Share | undefined)?.active;
@@ -417,6 +428,15 @@ export class DeviceManagerView implements View {
     const last = clients.last;
     setElided(this.clientsLast, last ? [last.client, nameWords(last.command), last.of, last.at.slice(5, 16)].filter(Boolean).join(" · ")
       : "None has changed anything since the program started.");
+    const labtwin = clients.labtwin;
+    this.labtwin.hidden = !labtwin;
+    if (!labtwin) return;
+    const other = !labtwin.own && Boolean(labtwin.registered);
+    setElided(this.labtwinDetail, labtwin.error ?? (labtwin.own ? "Registered" : other ? `Another ZLC is registered: ${labtwin.registered}` : "Not registered"));
+    this.labtwinDetail.classList.toggle("error", Boolean(labtwin.error));
+    this.labtwinDetail.classList.toggle("warning", other);
+    this.labtwinButton.text = labtwin.own ? "Remove" : "Register";
+    this.labtwinButton.setRole(labtwin.own ? "destructive" : "standard");
   }
 
   /** v2 set_sharing: the button says what it would do, the status counts, a row per browser. */

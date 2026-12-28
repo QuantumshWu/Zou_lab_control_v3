@@ -120,6 +120,33 @@ try {
     assert(line.textContent==='codex-mcp-client · Start node · camera_measurement_of_the_second_chamber · 12-26 14:05',line.textContent);
     assert(card.getBoundingClientRect().height===height,'the card changes its height');
   });
+  await check('LabTwin: its row says which ZLC its robots have, never the click; the button puts this one there or takes it away, and nothing moves',async()=>{
+    const card=[...view.root.querySelectorAll('.config-column.right .group')].find(card=>card.querySelector('.heading').textContent==='AI clients');
+    const row=card.querySelector('.list-row'),[detail,button]=[row.querySelector('.list-detail'),row.querySelector('button')];
+    const show=async labtwin=>{ctx.latest={...ctx.latest,clients:{operate:true,last:null,labtwin}};view.update(ctx.latest);await frame();};
+    const word=()=>button.querySelector('.current').textContent;
+    const boxes=()=>JSON.stringify([card,row,detail,button].map(node=>{const box=node.getBoundingClientRect();return [box.left,box.top,box.width,box.height];}));
+    await show(null);
+    assert(getComputedStyle(row).display==='none','shown on a computer without LabTwin');
+    await show({registered:null,own:false,error:null});
+    const stood=boxes();
+    same([row.querySelector('.list-title').textContent,detail.textContent,word()],['LabTwin','Not registered','Register'],'none');
+    button.click();
+    same(calls.at(-1),{action:'register_with_labtwin',registered:true},'sent');
+    same([detail.textContent,word()],['Not registered','Register'],'it follows the click');
+    await show({registered:'C:\\zlc\\bin\\ai\\zlc-mcp.exe',own:true,error:null});
+    same([detail.textContent,word(),boxes()===stood],['Registered','Remove',true],'this one');
+    button.click();
+    same(calls.at(-1),{action:'register_with_labtwin',registered:false},'sent');
+    const failed='C:\\Users\\lab\\AppData\\Local\\LabTwin\\mcp.json: expected value at line 1 column 1';
+    await show({registered:null,own:false,error:failed});
+    same([detail.textContent,detail.title,detail.classList.contains('error'),word(),boxes()===stood],[failed,failed,true,'Register',true],'a list that cannot be read');
+    const other='D:\\the control program of another year\\Zou_lab_control_v3\\bin\\ai\\zlc-mcp.exe';
+    await show({registered:other,own:false,error:null});
+    same([detail.textContent,detail.classList.contains('error'),detail.classList.contains('warning'),word(),boxes()===stood],[`Another ZLC is registered: ${other}`,false,true,'Register',true],'another one');
+    button.click();
+    same(calls.at(-1),{action:'register_with_labtwin',registered:true},'sent');
+  });
   await check('what looks right is checked: no texts overlap, every control\'s text centred, every control centred in its row (visual_invariants.js)',async()=>{
     await frame();await frame();
     const failures=window.visualInvariants.check(view.root);
