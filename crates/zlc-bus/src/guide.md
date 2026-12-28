@@ -313,13 +313,13 @@ draft (`edited` is true), `revert_node` puts the running configuration back. `st
 never refused.
 
 A wait ends in one of three ways: `reached`; `reached: false` at once, when what it is for can come no more; or
-`timed_out`, which ends the watching, never the run. `wait {node, until, run?}` is for its run to have completed
-(`until: "ready"`: to be ready; `"request"`: to ask the operator) and answers with the run's row: one that failed,
-was stopped or asks something has not completed. Of a processor it is for the run made of all its source has, or is
-to have, as that is asked: start the camera or the scan, then wait for the processor; at rest its last run is that one.
-When none comes, `note` says why. `wait {signal}` is for data newer than the signal has when it is asked, also of a
-run still to start, and of a scan's camera between two points; once what publishes it, and what that is made of, is at
-rest, none comes by itself, and the answer has the run that ended without.
+`timed_out`, which ends the watching, never the run. `wait {run, until}` is for that run, and `wait {node, until}` for
+the node's, to have completed (`until: "ready"`: to be ready; `"request"`: to ask the operator) and answers with the
+run's row: one that failed, was stopped or asks something has not completed. Of a processor it is for the run made of
+all its source has, or is to have, as that is asked: start the camera or the scan, then wait for the processor; at rest
+its last run is that one. When none comes, `note` says why. `wait {signal}` is for data newer than the signal has when
+it is asked, also of a run still to start, and of a scan's camera between two points; once what publishes it, and what
+that is made of, is at rest, none comes by itself, and the answer has the run that ended without.
 `batch` stops at an error, an unmet `expect`, or a wait that has not reached what it is for; what ran stays done.
 
 `list_experiments` answers even while the instrument is busy, and says so: `calls_in_flight`, and

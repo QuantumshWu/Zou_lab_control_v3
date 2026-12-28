@@ -2179,13 +2179,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // Plugin facts (host events, answers of calls made off this turn) reach the workbench here.
                 Event::UserEvent(event @ (AppEvent::Plugin(_) | AppEvent::Workbench(_) | AppEvent::CatalogReady)) => {
-                    let events = match event {
+                    let mut events = match event {
                         AppEvent::Plugin(event) => builtin.host_event(event),
-                        AppEvent::Workbench(event) => {
-                            // A sequencer lost with its computer lets its board go: the device is held failed.
-                            if let zlc_workbench::Event::Failed { instance, .. } | zlc_workbench::Event::Displaced { instance, .. } = &event { pulse.lose_device(instance); }
-                            std::iter::once(event).chain(builtin.replay()).collect()
-                        }
+                        AppEvent::Workbench(event) => std::iter::once(event).chain(builtin.replay()).collect(),
                         _ => {
                             trace::point("startup.catalog", || json!({}));
                             builtin.catalog_ready();
@@ -2199,6 +2195,10 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                             Vec::new()
                         }
                     };
+                    // A sequencer lost, with its computer or its world side, lets its board go: the device is held failed.
+                    for event in &mut events {
+                        if let zlc_workbench::Event::Failed { instance, .. } | zlc_workbench::Event::Displaced { instance, .. } = event { pulse.lose_device(instance); }
+                    }
                     let mut host = workbench_host::DesktopHost { runtime: &runtime, bindings: &mut bindings, accepted: &accepted,
                         queue: &mut queue, targets: &mut pending_targets };
                     for event in events { workbench.on_event(event, &mut host); }

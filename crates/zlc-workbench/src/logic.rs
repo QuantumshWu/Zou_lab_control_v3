@@ -2370,6 +2370,9 @@ impl Workbench {
         self.runs.iter().rev().filter(move |run| node.is_none_or(|node| run.node == node)).map(Run::row)
     }
 
+    /// The node whose run that is.
+    pub fn node_of(&self, run: &str) -> Option<&str> { self.run(run).map(|run| &*run.node) }
+
     /// One run whole, with the record in its folder: run.json once it has ended, until then what that begins with, start.json.
     pub fn get_run(&self, id: &str) -> Option<Value> {
         let run = self.run(id)?;

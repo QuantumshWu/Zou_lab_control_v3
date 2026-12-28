@@ -1345,9 +1345,12 @@ impl PulseHost {
         self.let_go(instance, true);
     }
 
-    /// The board's computer is gone (the workbench holds the device failed): the editor lets it go, nobody is told it closed.
-    pub fn lose_device(&mut self, instance: &str) {
-        if self.given.as_ref().is_some_and(|given| given.instance == instance) { self.let_go(instance, false); }
+    /// Lost is the board's device (its computer is gone), or the world side of the virtual one, which is that device lost and
+    /// is named so (the workbench holds the device failed): the editor lets the board go, nobody is told it closed.
+    pub fn lose_device(&mut self, instance: &mut String) {
+        let Some(given) = self.given.as_ref().filter(|given| given.instance == *instance || given.world.as_ref() == Some(instance)) else { return };
+        *instance = given.instance.clone();
+        self.let_go(instance, false);
     }
 
     fn let_go(&mut self, instance: &str, closed: bool) {
@@ -2222,12 +2225,17 @@ mod tests {
     /// (`lose_device`), and it is let go all the same.
     #[test]
     fn a_board_let_go_that_may_still_play_is_said_to() {
-        for how in ["not safe", "server gone", "lost"] {
+        for how in ["not safe", "server gone", "lost", "world lost"] {
             let (line, mut server, mut host, events, document) = lined(&format!("let_go_{}", how.replace(' ', "_")));
             claim(&host, &["scan#1"]);
             let id = run_asks(&host, "scan#1", "pulse_run", played(&document, 0)).unwrap()["command_id"].as_u64().unwrap();
             if how == "server gone" { server.close(); } else { line.lost.store(true, Ordering::SeqCst); }
-            if how == "lost" { host.lose_device("sequencer"); } else { host.close_device("sequencer"); }
+            if how == "world lost" { host.given.as_mut().unwrap().world = Some(world_instance("sequencer")); }
+            if how.ends_with("lost") {
+                let mut lost = if how == "lost" { "sequencer".to_owned() } else { world_instance("sequencer") };
+                host.lose_device(&mut lost);
+                assert!(lost == "sequencer" && host.given.is_none(), "{how}: {lost}");
+            } else { host.close_device("sequencer"); }
             let said = loop {
                 match events.recv_timeout(Duration::from_secs(30)).expect("what is left there") {
                     PulseEvent::Log { line, .. } if line.contains("ZLC CLOSED: ") => break line,
