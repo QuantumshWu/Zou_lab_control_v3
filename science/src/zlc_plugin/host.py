@@ -46,6 +46,8 @@ _LANE_REQUESTS = 64
 #: (PLUGIN_PROTOCOL §7).
 _UNANSWERED = frozenset({"refused", "timeout", "lost", "cancelled"})
 _CONCURRENT_CALLS = 8
+#: What is only shown of a node: neither its draft's check nor its Start waits for it.
+_SHOWN = frozenset(("editor_facts", "estimate_run"))
 _EMERGENCY_CALLS = 2
 
 
@@ -954,11 +956,14 @@ class Instance:
             self.process.instances.pop(self.name)
 
     def concurrent(self, op: str, params: dict[str, Any]) -> bool:
-        """Whether this request is an adapter call the device answers beside its lane: ``make_safe``
-        always -- Stop all never waits for the call the lane is in -- and the SPI methods and
-        commands (by name) its type declared ``concurrent``.  A disconnected device has only its
-        lane, where a Stop opens it again."""
+        """Whether this request is answered beside the lane.  Of a node, what is only shown of it
+        (``_SHOWN``): it reads the devices, as slow as they are, and what a check or a Start asks waits
+        for none of that.  Of a device, the adapter calls it answers so: ``make_safe`` always -- Stop all
+        never waits for the call the lane is in -- and the SPI methods and commands (by name) its type
+        declared ``concurrent``.  A disconnected device has only its lane, where a Stop opens it again."""
         declared = self.declared
+        if isinstance(declared, NodeType):
+            return op == "query" and str(params.get("name")) in _SHOWN
         if not isinstance(declared, DeviceType) or self.adapter is None or self.lost is not None:
             return False
         if op == "make_safe":

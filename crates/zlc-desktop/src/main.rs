@@ -2490,8 +2490,9 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
             .or_else(|| (workbench.paused() && bindings.has(panel)).then(|| "the board is paused (set_board {paused: false})".to_owned()));
         // Why who is to publish a signal does not.
         let failed = |signal: &str| boards(&accepted, &workbench, &viewers).iter().find_map(|board| board.nodes?.failed(signal).map(str::to_owned));
-        // A client's call is taken up once what it is of is there: the plugin types read, the pulse or its panel drawn, and
-        // what is read of a signal, or of a panel, with all there was of it as it was asked.
+        // A client's call is taken up once what it is of is there: the plugin types read, the pulse or its panel drawn, the
+        // editor of its node made of the draft it has (as it is, when that takes longer than a client waits), and what is
+        // read of a signal, or of a panel, with all there was of it as it was asked.
         for asked in std::mem::take(&mut early) {
             use remote::Turn::{Later, Never, Now};
             let (call, panel) = (&asked.call, asked.call.params["panel"].as_str().unwrap_or_default());
@@ -2511,6 +2512,8 @@ fn run(log: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 else if !types_known && zlc_workbench::Workbench::handles(&call.name) { Later("The plugin types are still being read".into()) }
                 else if pulse_undrawn(call, &mut pulse) { Later("The pulse is still being drawn".into()) }
+                else if let Some(node) = call.params["node"].as_str().filter(|_| call.name == "get_state" && std::time::Instant::now() < asked.until)
+                    .filter(|node| workbenches(&workbench, &viewers).any(|held| held.editor_to_come(node))) { Later(format!("The editor of {node} is still being made")) }
                 else if let Some((set, state)) = board {
                     match (state["panels"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == panel)), set.follows(panel).filter(|_| remote::reads_a_panel(&call.name)), rests(panel)) {
                         (None, _, None) => Later(format!("{panel} is still to be drawn the first time")),

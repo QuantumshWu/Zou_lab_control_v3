@@ -147,6 +147,27 @@ class Lifecycle(unittest.TestCase):
                 self.assertNotIn("stage", owner.instances)
             finally: release.set(); owner.cleanup()
 
+    def test_what_is_only_shown_of_a_node_holds_up_none_of_its_questions(self):
+        from zlc_atom.authoring import AuthoringSchema
+        from zlc_plugin import NodeKind, NodeType
+        owner = Owner(); reading = threading.Event(); release = threading.Event()
+        def editor(*facts): reading.set(); release.wait(2); return {"editor": "stack"}
+        instance = host.Instance(owner, "node/scan"); owner.instances["node/scan"] = instance
+        instance.declared = NodeType("scan", NodeKind.MEASUREMENT, AuthoringSchema(()), description="Scans.", build=lambda: None, outputs=(),
+                                     resolve_defaults=lambda *facts: {"period": 1}, editor_facts=editor)
+        ask = lambda identity, name: owner._request({"id": identity, "op": "query", "p": {"instance": "node/scan", "name": name}})
+        try:
+            ask(1, "editor_facts")
+            self.assertTrue(reading.wait(2))
+            ask(2, "resolve_defaults")
+            self.assertTrue(owner.wait(2), "its draft's check waited for the devices its editor reads")
+            self.assertEqual(owner.answers[2][0], {"period": 1})
+            self.assertNotIn(1, owner.answers)
+            release.set()
+            self.assertTrue(owner.wait(1))
+            self.assertEqual(owner.answers[1][0], {"editor": "stack"})
+        finally: release.set(); owner.cleanup()
+
     def test_a_query_handlers_own_refusal_expiry_or_loss_is_its_answer(self):
         owner = Owner()
         raised = {1: PluginError("refused", "the board refused"), 2: Refused("not this way"), 3: PluginError("timeout", "a read timed out"),

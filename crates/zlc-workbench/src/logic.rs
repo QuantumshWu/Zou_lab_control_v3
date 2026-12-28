@@ -291,10 +291,11 @@ pub fn split_signal(signal: &str) -> Option<(&str, &str)> {
 
 pub fn signal_key(producer: &str, output: &str) -> String { format!("@logic/{producer}/{output}") }
 
-/// The draft queries asked whenever a draft changes (PLUGIN_PROTOCOL §2);
-/// admission that needs data or files runs in the plugin at Start.
-const DRAFT_QUERIES: [&str; 10] = ["declare_outputs", "declare_previews", "resolve_field_availability", "resolve_field_choices", "resolve_field_units", "resolve_defaults",
-                                  "resolve_device_claims", "editor_facts", ADMIT_SOURCE, ADMIT];
+/// What a draft's check asks whenever the draft changes, and a Start waits for (PLUGIN_PROTOCOL §2);
+/// admission that needs data or files runs in the plugin at Start. The editor's model is asked with
+/// them ([`EDITOR_FACTS`]): it is shown, and decides nothing.
+const DRAFT_QUERIES: [&str; 9] = ["declare_outputs", "declare_previews", "resolve_field_availability", "resolve_field_choices", "resolve_field_units", "resolve_defaults",
+                                 "resolve_device_claims", ADMIT_SOURCE, ADMIT];
 /// What the draft cannot compute from what its source published (v2 admit_source): asked
 /// once every member of the source bundle has a schema; its answers are draft issues.
 const ADMIT_SOURCE: &str = "admit_source";
@@ -564,7 +565,7 @@ impl Workbench {
         let Some(node) = self.node(id) else { return };
         if node.instance != Instance::Open { return; }
         let Some(descriptor) = self.catalog.get(&node.type_id) else { return };
-        let names: Vec<String> = descriptor.node().queries.iter().filter(|name| DRAFT_QUERIES.contains(&name.as_str())).cloned().collect();
+        let names: Vec<String> = descriptor.node().queries.iter().filter(|name| DRAFT_QUERIES.contains(&name.as_str()) || *name == EDITOR_FACTS).cloned().collect();
         // The facts by name; the SDK passes them to the v2 callable in its own order (PLUGIN_PROTOCOL §5).
         let stamp = node.stamp();
         let args = json!({"values": Value::Object(node.draft.values.clone()), "devices": self.device_infos(&node.draft.device_keys),
@@ -662,6 +663,16 @@ impl Workbench {
         let newer = ask.is_some_and(|ask| ask.flying.is_some() || ask.waiting.is_some());
         let issue = match answer { Err(_) => true, Ok(Value::Array(found)) => [ADMIT, ADMIT_SOURCE].contains(&name) && !found.is_empty(), Ok(_) => false };
         (!(newer && issue) && !(name == ADMIT && self.admitted_otherwise(node))).then_some(answer)
+    }
+
+    fn has_editor(&self, node: &Node) -> bool {
+        self.catalog.get(&node.type_id).is_some_and(|item| item.node().queries.iter().any(|name| name == EDITOR_FACTS))
+    }
+
+    /// Whether the model of node `id`'s editor is still to come for its draft: what is there was made of another. (One
+    /// made of this draft stands while the devices it shows are read again, as at each point of a scan.)
+    pub fn editor_to_come(&self, id: &str) -> bool {
+        self.node(id).is_some_and(|node| self.has_editor(node) && !matches!(node.instance, Instance::Failed(_)) && self.standing(node, EDITOR_FACTS, 0).is_none())
     }
 
     /// Whether `admit`'s newest answer was told other values than the draft now takes effect with.
@@ -777,8 +788,7 @@ impl Workbench {
     /// goes, or says why it cannot: the bench as it is now may have completed it.
     pub(crate) fn bench_changed(&mut self, host: &mut dyn Host) {
         let asking: Vec<String> = self.nodes.iter().filter(|node| !node.draft.device_keys.values().all(String::is_empty)
-            || self.catalog.get(&node.type_id).is_some_and(|item| item.node().queries.iter().any(|name| name == EDITOR_FACTS)))
-            .map(|node| node.id.clone()).collect();
+            || self.has_editor(node)).map(|node| node.id.clone()).collect();
         for id in asking {
             if let Ok(node) = self.node_mut(&id) { node.check += 1; }
             self.ask_again(&id, None);
@@ -2327,7 +2337,7 @@ impl Workbench {
             "editor_facts_error": editor_facts.and_then(|answer| answer.as_ref().err()),
             // `editor_facts` is not the answer for this draft and check (none yet; its type's for a new
             // node, its plugin still opening; an older draft's, its plugin failed), or is asked again.
-            "editor_facts_pending": descriptor.is_some_and(|item| item.node().queries.iter().any(|name| name == EDITOR_FACTS)) && !node.checked(EDITOR_FACTS, node.check),
+            "editor_facts_pending": self.has_editor(node) && !node.checked(EDITOR_FACTS, node.check),
             "artifact_specs": descriptor.map(|item| item.node().artifact_inputs.iter().map(|spec| json!({"name": spec.name, "label": spec.label,
                 "file_filter": spec.file_filter, "required": spec.required.unwrap_or(true), "frame_claims": spec.frame_claims})).collect::<Vec<_>>()).unwrap_or_default(),
             "device_labels": descriptor.map(|item| item.node().devices.iter().map(|requirement| (requirement.argument.clone(), json!(words(&requirement.argument))))
