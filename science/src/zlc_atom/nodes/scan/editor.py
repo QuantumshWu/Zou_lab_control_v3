@@ -11,6 +11,7 @@ fields, ``plan`` (its axes, as the JSON document) and ``api_values`` (one
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 
@@ -90,74 +91,65 @@ def _rounded(value: float) -> float:
     return float(f"{float(value):.12g}")
 
 
-class _Spellings:
-    """A device knob's spellings past its unit's decimal shifts (dBm and mW,
-    Vpp, Vrms), its limits in each converted through the device's own law
-    when it has one -- an RF amplitude into its channel's load -- else by the
-    quantity's own; one conversion a unit family, its prefix rungs shifted
-    from it.  An axis's values are never converted: a unit picked keeps the
-    digits the operator wrote, read in it.  A slot or an API parameter has none."""
+def _in_family(device: object, port: ScanPort, family: str) -> list[float]:
+    """The port's limits, and its reading if it has one, in the unit ``family``, through the device's own law when
+    it has one -- an RF amplitude into its channel's load -- else by the quantity's own.  A reading the device cannot
+    say in it (0 Vpp in dBm) is left out; none where it cannot say the limits, or its policy refuses the unit."""
 
-    def __init__(self, tunables: Mapping[str, object] | None) -> None:
-        self._tunables = dict(tunables or {})
-        self._memo: dict[tuple, tuple] = {}
-        self._limits: dict[str, dict] = {}
-
-    def convert(self, port: ScanPort, values: Sequence[float], source: str, target: str) -> list[float]:
-        family, _prefix = DEFAULT_UNITS.family_and_prefix(target)
-        key, field = device_port_parts(port.port)
-        token = (port.port, tuple(float(value) for value in values), source, family.symbol)
-        if token not in self._memo:
-            self._memo[token] = tuple(convert_tunable_value(self._tunables.get(key), field, token[1], source, family.symbol))
-        return [_rounded(DEFAULT_UNITS.convert_decimal(value, family.symbol, target)) for value in self._memo[token]]
-
-    def limits(self, port: ScanPort) -> dict[str, list[float]]:
-        """The port's limits in each such spelling the device converts into
-        (one its policy refuses, or that fails to convert, is not offered)."""
-
-        if port.port in self._limits:
-            return self._limits[port.port]
-        limits: dict[str, list[float]] = {}
-        if port.port.startswith(DEVICE_PARAM_FAMILY):
-            try:
-                choices = DEFAULT_UNITS.display_choices(port.unit)
-            except UnitError:
-                choices = ()
-            shifts = {symbol for symbol, _decade in _ladder(port.unit)} | {port.unit}
-            for symbol in (symbol for symbol in choices if symbol not in shifts):
-                try:
-                    limits[symbol] = sorted(self.convert(port, (port.lo, port.hi), port.unit, symbol))
-                except Exception:  # noqa: BLE001 -- the device's refusal: that spelling is not offered
-                    continue
-        self._limits[port.port] = limits
-        return limits
-
-    def currents(self, port: ScanPort) -> dict[str, float]:
-        """Where the knob stands in each such spelling, by the same conversion."""
-
-        if port.current is None:
-            return {}
-        currents: dict[str, float] = {}
-        for symbol in self.limits(port):
-            try:
-                currents[symbol] = self.convert(port, (port.current,), port.unit, symbol)[0]
-            except Exception:  # noqa: BLE001 -- a reading the device cannot say in it (0 Vpp in dBm)
-                continue
-        return currents
+    limits = (port.lo, port.hi)
+    for numbers in ((limits,) if port.current is None else ((*limits, port.current), limits)):
+        try:
+            converted = convert_tunable_value(device, device_port_parts(port.port)[1], numbers, port.unit, family)
+        except Exception:  # noqa: BLE001 -- the device's refusal, of any type
+            continue
+        if all(map(math.isfinite, converted)):
+            return list(converted)
+    return []
 
 
-def _port(port: ScanPort, spellings: _Spellings) -> dict:
+def _spelled(ports: Sequence[ScanPort], tunables: Mapping[str, object] | None) -> dict[str, dict[str, list[float]]]:
+    """Each device knob's limits and reading in its spellings past its unit's decimal shifts (dBm and mW, Vpp, Vrms):
+    port -> spelling -> [low, high, reading], without the reading where there is none to say.
+
+    A knob is converted once a unit family, and the family's rungs are shifted from it for all knobs together: the
+    core is another process, and a hundred numbers cost the asking of one.  An axis's values are never converted: a
+    unit picked keeps the digits the operator wrote, read in it.  A slot or an API parameter has none."""
+
+    rungs: dict[str, list[tuple[str, str]]] = {}  # port -> its spellings, each with its family's own unit
+    own: dict[str, dict[str, list[float]]] = {}  # that unit -> port -> its numbers in it
+    for port in ports:
+        if not port.port.startswith(DEVICE_PARAM_FAMILY):
+            continue
+        try:
+            choices = DEFAULT_UNITS.display_choices(port.unit)
+        except UnitError:
+            continue
+        shifts = {symbol for symbol, _decade in _ladder(port.unit)} | {port.unit}
+        rungs[port.port] = [(symbol, DEFAULT_UNITS.family_of(symbol).symbol) for symbol in choices if symbol not in shifts]
+        device = (tunables or {}).get(device_port_parts(port.port)[0])
+        for family in dict.fromkeys(family for _symbol, family in rungs[port.port]):
+            if numbers := _in_family(device, port, family):
+                own.setdefault(family, {})[port.port] = numbers
+    shifted: dict[str, dict[str, list[float]]] = {}  # spelling -> port -> its numbers in it
+    for symbol, family in dict.fromkeys(rung for offered in rungs.values() for rung in offered if rung[1] in own):
+        numbers = iter(DEFAULT_UNITS.convert([number for row in own[family].values() for number in row], family, symbol).tolist())
+        shifted[symbol] = {port: [_rounded(next(numbers)) for _number in row] for port, row in own[family].items()}
+    return {port: {symbol: shifted[symbol][port] for symbol, _family in offered if port in shifted.get(symbol, ())}
+            for port, offered in rungs.items()}
+
+
+def _port(port: ScanPort, spelled: Mapping[str, list[float]]) -> dict:
     """One knob with the branch it hangs under (a device's under the device),
     its name within it and the spellings its axis may be authored in: each
     with its decade against the port's unit, or None and the port's limits
-    and reading in it where no decimal shift reaches it."""
+    and reading in it (``spelled``) where no decimal shift reaches it."""
 
-    limits = spellings.limits(port)
-    ladder = _ladder(port.unit) or ([[port.unit, 0]] if limits else [])
-    units = [*ladder, *([symbol, None] for symbol in limits)]
+    ladder = _ladder(port.unit) or ([[port.unit, 0]] if spelled else [])
+    units = [*ladder, *([symbol, None] for symbol in spelled)]
     return {**asdict(port), "group": port.group or port_group(port.port), "leaf": port_leaf(port.port),
-            "units": units, "families": _families(symbol for symbol, _decade in units), "limits": limits,
-            "currents": spellings.currents(port)}
+            "units": units, "families": _families(symbol for symbol, _decade in units),
+            "limits": {symbol: sorted(numbers[:2]) for symbol, numbers in spelled.items()},
+            "currents": {symbol: numbers[2] for symbol, numbers in spelled.items() if len(numbers) > 2}}
 
 
 def _summary(plan: object, preview: Mapping | None = None) -> tuple[str, str]:
@@ -307,7 +299,6 @@ def scan_editor_facts(values: Mapping[str, object], pulse: Mapping[str, object] 
     devices: a knob's limits in its other spellings are converted through them.
     ``unread``: why a lent device offered nothing, by device key."""
 
-    spellings = _Spellings(tunables)
     ports = [*hardware_scan_ports_for(pulse), *api_scan_ports_for(pulse)] if pulse is not None else []
     if pulse is not None:
         # An API parameter stands at the value this run gives it: its own, else the pulse's.
@@ -328,6 +319,7 @@ def scan_editor_facts(values: Mapping[str, object], pulse: Mapping[str, object] 
     # An axis on a knob nobody offers now (a slot renamed, a binding taken off,
     # a device closed) keeps saying what was authored, under its owner.
     offered = {port.port for port in ports}
+    spelled = _spelled(ports, tunables)
     unoffered = {}
     for row in (item for axis in preview["rows"] for item in (axis, *axis.get("links", ()))):
         name = row["port"]
@@ -343,7 +335,7 @@ def scan_editor_facts(values: Mapping[str, object], pulse: Mapping[str, object] 
         "families": dict(_FAMILIES),
         # The families the HOST walks between fires: their rows stand outside the board's.
         "host_advanced": [prefix for prefix in _FAMILIES.values() if host_advanced_port(prefix + "x")],
-        "ports": [_port(port, spellings) for port in ports],
+        "ports": [_port(port, spelled.get(port.port, {})) for port in ports],
         "withheld": {} if pulse is None else unscannable_api_ports(pulse),
         "unoffered": unoffered,
         "unread": "; ".join(f"{getattr((tunables or {}).get(key), 'role', '') or key} could not be read: {reason}"

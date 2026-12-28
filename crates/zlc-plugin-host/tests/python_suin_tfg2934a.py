@@ -282,6 +282,27 @@ class SuinTfg2934a(unittest.TestCase):
             self.assertEqual(generator.messages if isinstance(messages, list) else len(generator.messages), messages)
         self.assertEqual(self.shown(source), self.shown(opened(generator, Prompt)[0]))
 
+    def test_the_core_is_asked_about_knobs_together(self):
+        """The core is another process: showing the knobs asks it nothing, and a scan's editor, which says each
+        power's edges and reading in every unit, once a channel for the watts and once a prefix for them all."""
+
+        from zlc_atom.nodes.scan.editor import scan_editor_facts
+        from zlc_atom.nodes.scan.plan import scan_ports_for_devices
+        from zlc_plugin import services
+        source, _ = opened()
+        said = lambda: scan_editor_facts({}, None, scan_ports_for_devices({'rf': source}), {'rf': source})
+        first = said()  # each unit's family and prefix are asked once in the process's life
+        asked, call = [], services.call
+        with mock.patch.object(services, 'call', side_effect=lambda operation, *a, **k: asked.append(operation) or call(operation, *a, **k)):
+            self.shown(source)
+            self.assertEqual(asked, [])
+            self.assertEqual(said(), first)
+        (power,) = [port for port in first['ports'] if port['leaf'] == 'ch1_power']
+        prefixes = [symbol for symbol, family in power['families'].items() if symbol != family]
+        self.assertEqual(sorted(power['limits']), sorted(power['currents']))
+        self.assertEqual(asked.count('units.convert'), 4 + len(prefixes))
+        self.assertEqual(asked.count('units.decimal'), 0)
+
     def test_an_amplitude_the_instrument_limits_is_what_it_says(self):
         for driver, messages in ((SuinTfg2934aRfSource, 1 + 2 + 1), (Prompt, 2)):  # told again apart; and its unit
             with self.subTest(driver=driver.__name__):
