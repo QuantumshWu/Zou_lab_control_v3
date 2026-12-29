@@ -86,9 +86,10 @@ class VirtualCamera:
         self._exposure_seconds = float(self.config.exposure_seconds)
         self._roi_xywh = self._snapped_roi(self.config.roi_xywh)
         self._records = RecordQueue("virtual camera", join_timeout_seconds=2.0)
-        #: The exposures begun and not read out yet: each one's ordinal, frame, end, settings session and epoch.
-        self._exposures: deque[tuple[int, np.ndarray, float, str, int]] = deque()
-        #: When the exposure begun last is over (``time.monotonic``).
+        #: The exposures begun and not read out yet: each one's ordinal, frame, start by the camera's clock,
+        #: readout (``time.monotonic``), settings session and epoch.
+        self._exposures: deque[tuple[int, np.ndarray, float, float, str, int]] = deque()
+        #: When the exposure begun last is over, by the camera's clock.
         self._exposed_until = float("-inf")
         self._expected_frames: int | None = None
         self._next_ordinal = 0
@@ -114,7 +115,8 @@ class VirtualCamera:
 
     @property
     def stamps_frames(self) -> bool:
-        # The virtual sensor's frames carry the time its world exposed them.
+        # Each frame carries when its exposure began: by the clock of the board that triggers it, or
+        # by this computer's (``time.monotonic``) where it runs free.
         return True
 
     def working_point(self) -> CameraWorkingPoint:
@@ -307,7 +309,8 @@ class VirtualCamera:
                         roi = self._roi_xywh
                         settings_session_id = self._device_session_id
                         settings_epoch = self._settings_epoch
-                        until = time.monotonic() + exposure
+                        at = time.monotonic()
+                        read_out = at + exposure
                         ordinal = self._next_ordinal
                         self._next_ordinal += 1
                         provided = None
@@ -316,11 +319,11 @@ class VirtualCamera:
                             self._condition.wait()
                         if not self._exposures:
                             break
-                        ordinal, provided, until, settings_session_id, settings_epoch = self._exposures.popleft()
+                        ordinal, provided, at, read_out, settings_session_id, settings_epoch = self._exposures.popleft()
                 # A frame is read out when its exposure is over; a capture that ends before
                 # that has no such frame. (Waited out without the lock: a timed Condition
                 # wait would land on the timer's tick.)
-                if sleep_until(until, ended):
+                if sleep_until(read_out, ended):
                     break
                 if provided is None:
                     # The source renders the ROI alone (a frame costs its own pixels).
@@ -346,8 +349,7 @@ class VirtualCamera:
                         ordinal + 1,
                         ordinal,
                         ordinal,
-                        None,
-                        None,
+                        *divmod(round(at * 1e6), 1_000_000),
                         time.time_ns(),
                         settings_session_id=settings_session_id,
                         settings_epochs=(settings_epoch,),
@@ -370,7 +372,7 @@ class VirtualCamera:
                 self._condition.notify_all()
 
     def exposing(self, at: float) -> bool:
-        """Whether the exposure begun last still runs at ``at`` (``time.monotonic``).
+        """Whether the exposure begun last still runs at ``at`` (s, by the camera's clock).
 
         A sensor that is exposing does not see an edge: no frame comes of one
         that arrives before its exposure is over (``working_point`` states the
@@ -380,8 +382,11 @@ class VirtualCamera:
         with self._condition:
             return at < self._exposed_until
 
-    def expose(self, frame: np.ndarray, *, until: float) -> None:
-        """An external edge began an exposure: ``frame`` is what it sees, read out when it is over (``until``)."""
+    def expose(self, frame: np.ndarray, *, at: float, until: float, read_out: float) -> None:
+        """An external edge began an exposure, from ``at`` to ``until`` (s, by the camera's clock).
+
+        ``frame`` is what it sees; it is read out at ``read_out`` (``time.monotonic``).
+        """
 
         if self._free_running:
             raise RuntimeError("free-running virtual camera does not accept triggers")
@@ -408,7 +413,7 @@ class VirtualCamera:
             provided = np.empty((height, width), dtype=self._frame_dtype)
             np.clip(image, self._frame_limits.min, self._frame_limits.max,
                     out=provided, casting="unsafe")
-            self._exposures.append((self._next_ordinal, provided, until, self._device_session_id, self._settings_epoch))
+            self._exposures.append((self._next_ordinal, provided, at, read_out, self._device_session_id, self._settings_epoch))
             self._next_ordinal += 1
             self._exposed_until = until
             self._condition.notify_all()

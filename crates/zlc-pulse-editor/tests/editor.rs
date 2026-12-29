@@ -233,7 +233,7 @@ fn a_stop_ends_an_on_pulse_still_on_its_way() {
 fn a_pulse_that_fails_or_is_lost_is_told() {
     struct Broken;
     impl zlc_pulse::board::World for Broken {
-        fn play_run(&self, _timeline: &zlc_pulse::json::Json, _stop: &std::sync::Arc<zlc_pulse::transport::Event>) -> zlc_pulse::Result<()> {
+        fn play_run(&self, _timeline: &zlc_pulse::json::Json, _begins: u64, _stop: &std::sync::Arc<zlc_pulse::transport::Event>) -> zlc_pulse::Result<()> {
             Err(zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, "the simulation is gone"))
         }
     }

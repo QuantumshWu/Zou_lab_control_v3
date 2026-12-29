@@ -473,8 +473,9 @@ class FrameTally:
             self.first = ordinal if self.first is None else self.first
             self.last = ordinal
             self.cycle_ends += ordinal in cycle_ends
-            stamp = frame_time(record)
-            self.camera = (stamp, stamp) if self.camera is None else (self.camera[0], stamp)
+            if record.timestamp_seconds is not None:
+                stamp = frame_time(record)
+                self.camera = (stamp, stamp) if self.camera is None else (self.camera[0], stamp)
             self.host = (host, host) if self.host is None else (self.host[0], host)
             self.frames += 1
 
@@ -483,7 +484,8 @@ class FrameTally:
         if not self.frames or not (now or monotonic() - self._said >= FRAMES_EVERY):
             return
         journal.note("camera", "frames", key=key, frames=self.frames, ordinals=[self.first, self.last],
-                     cycle_ends=self.cycle_ends, camera_seconds=round(self.camera[1] - self.camera[0], 6),
+                     cycle_ends=self.cycle_ends,
+                     **({} if self.camera is None else {"camera_seconds": round(self.camera[1] - self.camera[0], 6)}),
                      host_seconds=round((self.host[1] - self.host[0]) / 1e9, 6),
                      longest_gap_ms=round(self.longest_gap_ns / 1e6, 3), reads=self.reads, full_reads=self.full_reads)
         self._said = monotonic()

@@ -116,11 +116,11 @@ impl Lane {
 struct PluginWorld { host: PluginHost, instance: String }
 
 impl World for PluginWorld {
-    fn play_run(&self, timeline: &Json, _stop: &Arc<Event>) -> zlc_pulse::Result<()> {
+    fn play_run(&self, timeline: &Json, begins: u64, _stop: &Arc<Event>) -> zlc_pulse::Result<()> {
         let ticks = timeline.get("duration_ticks").and_then(Json::as_int).unwrap_or(0) as f64;
         let clock = timeline.get("clock_hz").and_then(Json::as_f64).unwrap_or(1.0);
         let deadline = Duration::from_secs_f64(ticks / clock + 30.0);
-        self.host.spi(&self.instance, "play_run", json!([to_value(timeline)]), json!({}), deadline).map(|_| ())
+        self.host.spi(&self.instance, "play_run", json!([to_value(timeline), begins]), json!({}), deadline).map(|_| ())
             .map_err(|error| zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, format!("{}: {error}", self.instance)))
     }
     fn safe(&self) { let _ = self.host.spi(&self.instance, "safe", json!([]), json!({}), Duration::from_secs(5)); }
@@ -2260,7 +2260,7 @@ mod tests {
     fn the_windows_close_makes_the_board_safe_off_the_turn_and_its_end_waits_for_it() {
         struct SlowSafe(Mutex<Option<std::time::Instant>>);
         impl World for SlowSafe {
-            fn play_run(&self, _timeline: &Json, _stop: &Arc<Event>) -> zlc_pulse::Result<()> { Ok(()) }
+            fn play_run(&self, _timeline: &Json, _begins: u64, _stop: &Arc<Event>) -> zlc_pulse::Result<()> { Ok(()) }
             fn safe(&self) { std::thread::sleep(Duration::from_millis(600)); *lock(&self.0) = Some(std::time::Instant::now()); }
         }
         for awaited in [false, true] {

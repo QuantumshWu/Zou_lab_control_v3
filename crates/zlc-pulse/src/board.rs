@@ -30,8 +30,10 @@ use crate::wire::{STATUS_DONE, STATUS_ERROR, STATUS_RUNNING, load_streamer_confi
 /// The world side of the virtual board: what one played run does.
 pub trait World: Send + Sync {
     /// Play one run from now (its [`run_timeline`]); answer when its physical
-    /// duration has passed or `stop` was set.
-    fn play_run(&self, timeline: &Json, stop: &Arc<Event>) -> Result<()>;
+    /// duration has passed or `stop` was set. `begins`: when the board begins it,
+    /// in ticks of its own clock, by which one run follows another without a gap
+    /// however late this computer comes to play it.
+    fn play_run(&self, timeline: &Json, begins: u64, stop: &Arc<Event>) -> Result<()>;
     /// The board went SAFE.
     fn safe(&self) {}
 }
@@ -159,14 +161,23 @@ impl VirtualBoard {
     }
 }
 
-/// Wait out one run's physical duration, or until stopped.
+/// The clock of this program's virtual boards, in ticks of `clock_hz`.
+fn board_clock(clock_hz: f64) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_secs_f64() * clock_hz) as u64
+}
+
+/// Wait out one run's physical duration, or until stopped. `begins`: when the board begins it, then when it
+/// begins the next.
 fn play_one(program: &CompiledProgram, point: Option<&[u64]>, world: Option<&dyn World>, stop: &Arc<Event>,
-            timelines: &mut Vec<Option<Json>>, row: usize) -> Result<bool> {
+            timelines: &mut Vec<Option<Json>>, row: usize, begins: &mut u64) -> Result<bool> {
     if stop.is_set() { return Ok(false); }
     let started = Instant::now();
     if let Some(world) = world {
         if timelines[row].is_none() { timelines[row] = Some(run_timeline(program, point)?); }
-        world.play_run(timelines[row].as_ref().expect("made"), stop)?;
+        let timeline = timelines[row].as_ref().expect("made");
+        world.play_run(timeline, *begins, stop)?;
+        *begins += timeline.get("duration_ticks").and_then(Json::as_int).expect("a timeline has its length") as u64;
     }
     let table: Option<Vec<Vec<u64>>> = point.map(|point| vec![point.to_vec()]);
     let duration = Duration::from_secs_f64(run_duration_seconds(program, table.as_deref(), 1, 1)?.max(0.0));
@@ -180,17 +191,18 @@ fn play(program: &CompiledProgram, rows: &[Vec<u64>], run_repeats: u64, scan_rep
         memory: &MemoryRegisterTransport) -> std::result::Result<(), (Error, u32)> {
     let points: Vec<Option<&[u64]>> = if rows.is_empty() { vec![None] } else { rows.iter().map(|row| Some(row.as_slice())).collect() };
     let mut timelines = vec![None; points.len()];
+    let mut begins = board_clock(program.clock_hz);
     let mut cursor: u32 = 0;
     let fail = |error: Error, cursor: u32| (error, cursor);
     if run_repeats == 0 {
-        while play_one(program, points[0], world, stop, &mut timelines, 0).map_err(|e| fail(e, cursor))? {}
+        while play_one(program, points[0], world, stop, &mut timelines, 0, &mut begins).map_err(|e| fail(e, cursor))? {}
         return Ok(());
     }
     let mut sweep = 0;
     while scan_repeats == 0 || sweep < scan_repeats {
         for (row, point) in points.iter().enumerate() {
             for _ in 0..run_repeats {
-                if !play_one(program, *point, world, stop, &mut timelines, row).map_err(|e| fail(e, cursor))? { return Ok(()); }
+                if !play_one(program, *point, world, stop, &mut timelines, row, &mut begins).map_err(|e| fail(e, cursor))? { return Ok(()); }
             }
             if stop.is_set() { return Ok(()); }
             if scan_repeats != 0 && sweep + 1 == scan_repeats && row + 1 == points.len() {
