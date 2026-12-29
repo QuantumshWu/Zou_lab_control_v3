@@ -1368,7 +1368,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("get_fit", GetFit, read, false,
         "The panel's fit, of all the data there is when you ask, as a table: parameter names and units, then per fitted cell its values, standard errors and reduced chi-square, or why its fit failed. A number that is none is null."),
     command!("wait", Wait, read, true,
-        "Wait until a node's run has completed (or is ready, or asks the operator), or a signal has newer data: reached; or false at once when that can come no more; or timed_out."),
+        "Wait until a node's run has completed (or is ready, or asks the operator), or a signal has newer data: reached; or false at once when that can come no more; or timed_out. \
+        Calls sent side by side are answered side by side, in no order: what is to come after the wait goes into one batch with it."),
     command!("stop_all", Empty, control, false,
         "Stop every run and drive every registered output (the pulse board, RF outputs) to its safe state; answered once all of it has. Nothing asked of them before it is done after it. Never refused."),
     command!("add_panel", AddPanel, control, false,
@@ -1399,7 +1400,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     command!("edit_device", EditDevice, control, false, "Change a draft device's name, type (settings reset) or Init settings."),
     command!("edit_simulation", SimulationValues, control, false, "Change the simulated world's settings in the draft."),
     command!("use_template", UseTemplate, control, false, "Replace the apparatus draft with every virtual (or every hardware) device type."),
-    command!("discover_devices", Empty, control, false, "Scan for connected hardware; results appear in apparatus.discovered."),
+    command!("discover_devices", Empty, control, false,
+        "Scan for connected hardware; results appear in apparatus.discovered. The ports and instruments the apparatus names are left alone. Every other free serial port is opened and asked, \
+        by which a board such as an Arduino may restart, and every other USB or network instrument VISA lists is asked *IDN?: not while another program controls any of them."),
     command!("add_discovered", Discovered, control, false, "Copy a discovered device into the apparatus draft."),
     command!("load_apparatus", OptionalPath, control, false, "Replace the apparatus draft from a zlc.installation file."),
     command!("save_apparatus", SaveApparatus, control, false,

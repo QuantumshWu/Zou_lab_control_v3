@@ -121,7 +121,7 @@ class PxieLibrary:
             self._dll = ctypes.CDLL(str(dll))
         except OSError as error:
             raise DriverMissing(f"{dll} could not be loaded: {error} (it is the addressing build's 64-bit DLL, and needs WDAPI1020.dll, "
-                                "the Jungo WinDriver API the vendor's driver setup copies into System32)") from error
+                                "the Jungo WinDriver API the vendor's driver setup copies into System32)")
         missing = [name for name in ADDRESSING_EXPORTS if not hasattr(self._dll, name)]
         if missing:
             raise DriverMissing(f"{dll} is not the addressing build: it has no {', '.join(missing)} (the rearrangement "

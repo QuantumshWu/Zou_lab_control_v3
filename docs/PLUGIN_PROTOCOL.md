@@ -979,7 +979,8 @@ flight; overflow ends that subscription with an error, never a silent drop.
 
 Every error is `{kind, type, message, traceback}`. `message` is its one text, given alike to
 a window and to an AI client: its own words, its notes, the errors it is a group of and the
-one it was raised from, a line each. A window short of room cuts it where it shows it;
+one it was raised from, a line each (so a sentence that gives another error's words itself is
+not raised `from` it: they would stand there twice). A window short of room cuts it where it shows it;
 the `traceback` is in the run's record, a device open's in the session journal. `kind`
 keeps v2's command outcome distinctions:
 

@@ -44,7 +44,7 @@ def resolve_vendor_file(anchor_file: str, filename: str, *, what: str) -> str:
         except ValueError as error:
             raise FileNotFoundError(
                 f"{manifest} is not valid JSON: {error}"
-            ) from error
+            )
         entry = mapping.get(filename) if isinstance(mapping, dict) else None
         if entry:
             path = Path(str(entry)).expanduser()

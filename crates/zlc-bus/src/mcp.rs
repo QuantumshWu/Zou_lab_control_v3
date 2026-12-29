@@ -311,7 +311,8 @@ mod tests {
         assert!(answer.get("note").is_none());
         let listed = answer["experiments"].clone();
         assert_eq!(listed.as_array().unwrap().iter().map(|row| (row["experiment"].as_u64().unwrap(), row["clients_may"].as_str().unwrap())).collect::<Vec<_>>(), [(5, "operate"), (7, "operate"), (9, "look")]);
-        assert!(listed.as_array().unwrap().iter().all(|row| row.get("note").is_none()), "of one release with them");
+        assert_eq!(listed.as_array().unwrap().iter().map(|row| row["note"].as_str().is_some_and(|note| note.contains("May operate"))).collect::<Vec<_>>(), [false, false, true]);
+        assert!(listed[0].get("note").is_none() && listed[1].get("note").is_none(), "of one release with them, and they may operate");
         // One that ends over a call: what became of it is not known.
         ending(&folder, 11);
         assert!(refusal(&call(&entry, "get_fit", json!({"experiment": 11, "panel": "p"}))).contains("Whether that was done is not known"));

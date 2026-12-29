@@ -36,8 +36,8 @@ a processor at rest made it of an earlier run of its source, or there is nothing
 
 Which experiment. `list_experiments` names the programs that run on this computer of the ZLC your zlc-mcp belongs to:
 `experiment` (its number), `kind` (an experiment, or a Figure Viewer or Pulse Editor run by itself), `workspace`,
-whether you may operate it or only look. Every other call but `guide` gives that number, `experiment`: the program it
-is for. No call starts a program.
+whether you may operate it or only look (`note` then says where its operator changes that). Every other call but
+`guide` gives that number, `experiment`: the program it is for. No call starts a program.
 A number that no longer runs is refused, naming what does: ZLC was closed or started anew, so read the state again.
 
 Topics: setup, devices, acquisition, pulse, calibration, processing, scan, plot, fit, files, recipes,
@@ -268,9 +268,20 @@ window (`configure {panel, binding: {window: N}}`). To have every shot, give the
 
 That is for looking. For a program that computes, `read_signal {signal, dataset, path: "data/counts.npz"}` writes all
 of it to a new file (any folder; never over a file that is there) and answers what it is, `saved` and `bytes`, without
-the numbers. The file is a NumPy archive like a saved Figure's `.npz`: `data` (repeat, point, then the value's own
-axes), with `data.validity` and `data.sigma` where there are such. `numpy.load` opens it for the numbers;
-`zlc_data.figure_archive.read_archive` (the checkout's `science/src`) gives its axes, units and how it was taken as well.
+the numbers. The file is a NumPy archive, as a saved Figure's `.npz` is: `file = numpy.load(path)`.
+
+- `file["data"]`: the numbers, (repeat, point, then the value's own axes). `data.sigma`: their uncertainty, where there
+  is one. `data.validity`: true where a number can be used; without it all can, unless `about["validity"]` says `invalid`.
+- `about = json.loads(str(file["info"]))["sections"]["dataset"]["data"]`: what they are. `about["schema"]` has
+  `repeat_domain`, `point_domain` and `cell_domain`, for the axes of `data` in this order, each with its `axes`: `name`,
+  `unit` and `coordinates` (null: counted from `index_origin`). A scan's x values are
+  `about["schema"]["point_domain"]["axes"][0]["coordinates"]`, in the order of the points.
+  Where a domain has several axes (a scan of two things), the place of each point in the `coordinates` of `axes[k]` is
+  `axis_codes[k]`, a list or `{"range": [start, stop, step]}`; where it has `axis_code_repeats`, it is
+  `numpy.tile(numpy.repeat(those, each), all)` with `each, all = axis_code_repeats[k]`.
+- `json.loads(file["lineage.json"])`: how it was taken (the pulse, each node's settings, the devices).
+
+`zlc_data.figure_archive.read_archive` (the checkout's `science/src`) reads all of it.
 
 ## recipes
 

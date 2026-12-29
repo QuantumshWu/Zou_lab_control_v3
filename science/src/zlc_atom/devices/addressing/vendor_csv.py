@@ -68,7 +68,7 @@ def parse_csv(data: bytes) -> tuple[tuple[VendorRow, ...], CsvLayout]:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise ValueError(f"the table is not UTF-8 text ({error})") from error
+        raise ValueError(f"the table is not UTF-8 text ({error})")
     bom = text.startswith(_BOM)
     if bom:
         text = text[1:]

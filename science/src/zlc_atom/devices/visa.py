@@ -69,7 +69,7 @@ def visa_resources() -> VisaResources:
         raise RuntimeError(
             f"PyVISA is not installed for {sys.executable}, the interpreter the plugin host "
             f"runs: `pip install PyVISA PyVISA-py` into it ({type(error).__name__}: {error})"
-        ) from error
+        )
     try:
         return pyvisa.ResourceManager()
     except Exception as error:
@@ -85,7 +85,7 @@ def visa_resources() -> VisaResources:
             "system NI-VISA whose visa32/visa64 DLL was not found, so install "
             "NI-VISA, or `pip install PyVISA-py` into that same interpreter "
             f"({type(error).__name__}: {error})"
-        ) from error
+        )
 
 
 class VisaScpiLink:

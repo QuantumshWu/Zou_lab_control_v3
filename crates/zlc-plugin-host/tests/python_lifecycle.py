@@ -66,6 +66,20 @@ class Lifecycle(unittest.TestCase):
         except Exception as error:
             self.assertEqual(error_payload(error)["message"], payload["message"])
 
+    def test_a_library_that_is_not_there_is_told_once(self):
+        from zlc_atom.devices.slm import solver
+        from zlc_atom.devices.visa import visa_resources
+        for library, needing in (("pyvisa", visa_resources), ("cupy", solver._rearrangement_cuda_imports)):
+            with self.subTest(library), patch.dict(sys.modules, {library: None}):
+                with self.assertRaises(RuntimeError) as failed:
+                    needing()
+                told = error_payload(failed.exception)
+                missing = str(failed.exception.__context__)
+                self.assertIn(library, missing)
+                # Its sentence gives the library's words, and they stand nowhere else in it; the trace has that error.
+                self.assertEqual((told["message"], told["message"].count(missing)), (str(failed.exception), 1))
+                self.assertIn(f"{type(failed.exception.__context__).__name__}: {missing}", told["traceback"])
+
     def test_predecode_refusal_releases_each_unread_block_lend_once(self):
         import queue
         owner = Owner(); owner._releases = queue.SimpleQueue()

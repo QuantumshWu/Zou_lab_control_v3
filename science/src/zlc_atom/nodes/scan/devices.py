@@ -121,7 +121,7 @@ class ScanDeviceKnobs:
                     f"device field {field!r} of {key!r} was not put back to "
                     f"its pre-run value {value!r} {unit}: {error}"
                 )
-                failure.__cause__ = error
+                failure.__context__ = error  # its words are in the sentence, its trace is not
                 failures.append(failure)
         self._pre_run.clear()
         if len(failures) == 1:

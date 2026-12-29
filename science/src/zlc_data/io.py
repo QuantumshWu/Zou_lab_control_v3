@@ -92,7 +92,7 @@ def _array(
     try:
         return np.asarray(arrays[key])
     except (TypeError, ValueError) as exc:
-        raise NPZFormatError(f"cannot read array {key!r}: {exc}") from exc
+        raise NPZFormatError(f"cannot read array {key!r}: {exc}")
 
 
 def snapshot_manifest(
@@ -214,7 +214,7 @@ def snapshot_from_manifest(
         try:
             block = block.with_placements(placements["origins"], placements["shapes"])
         except (TypeError, ValueError, OverflowError) as error:
-            raise NPZFormatError(f"invalid manifest.placements: {error}") from error
+            raise NPZFormatError(f"invalid manifest.placements: {error}")
     return OwnedSnapshot(ref, block)
 
 

@@ -353,7 +353,7 @@ def open_serial_port(port: str, baud: int, **settings):
         return serial.Serial(port, baud, **settings)
     except OSError as error:  # serial.SerialException is one
         serial_fault(serial_name(port), str(error))
-        raise SerialPortError(f"{port} could not be opened: {error} -- {serial_ports_here()}", error=str(error)) from error
+        raise SerialPortError(f"{port} could not be opened: {error} -- {serial_ports_here()}", error=str(error))
 
 
 def search_serial_ports(ports, probe: Callable[[str], object], *, first: bool = False,

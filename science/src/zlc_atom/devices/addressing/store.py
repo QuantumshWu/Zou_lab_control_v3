@@ -44,7 +44,7 @@ class ConfigStore:
         try:
             return config_from_json(strict_json_loads(self.path.read_text(encoding="utf-8"), str(self.path)))
         except (OSError, ValueError, TypeError, KeyError) as error:
-            raise ValueError(f"the configuration file {self.path} cannot be read: {error}") from error
+            raise ValueError(f"the configuration file {self.path} cannot be read: {error}")
 
     def save(self, config: CardConfig) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

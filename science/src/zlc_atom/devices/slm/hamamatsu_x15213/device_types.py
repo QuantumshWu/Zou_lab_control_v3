@@ -510,7 +510,7 @@ def _load_sdk():
             handle.close()
         raise OSError(
             f"could not load {library}: {type(error).__name__}: {error}"
-        ) from error
+        )
 
 
 def _print_client_endpoints(bind_host: str, port: int) -> None:

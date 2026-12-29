@@ -162,7 +162,7 @@ class Hwt3100WaveformSource:
                 raise RuntimeError(
                     f"{config.port} refused a serial setting while looking for the HWT3100 "
                     f"(baud {SUPPORTED_BAUDS}): {error}"
-                ) from error
+                )
             self._baud = outcome.baud
             self._baud_note = outcome.note
             ceiling = max_poll_rate_hz(self._baud)
