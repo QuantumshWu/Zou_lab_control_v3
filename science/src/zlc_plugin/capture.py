@@ -10,7 +10,7 @@ def _validate(operation, **params):
     try:
         return call(operation, params)
     except ValueError as error:
-        raise RuntimeError(str(error)) from error
+        raise RuntimeError(str(error))
 
 
 def validate_batch(ordinals, *, expected_start: int, group_size: int = 1):

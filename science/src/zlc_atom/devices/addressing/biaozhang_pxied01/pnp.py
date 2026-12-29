@@ -63,7 +63,7 @@ def query_cards(run: Callable[..., Any] = subprocess.run) -> tuple[tuple[PciCard
     except subprocess.TimeoutExpired as error:
         raise LocationUnavailable(f"Windows did not say where the cards are within {TIMEOUT_SECONDS:g} s") from error
     except OSError as error:
-        raise LocationUnavailable(f"Windows could not be asked where the cards are ({error})") from error
+        raise LocationUnavailable(f"Windows could not be asked where the cards are ({error})")
     text = (answer.stdout or "").strip()
     if answer.returncode != 0 or not text:
         reason = (answer.stderr or "").strip() or f"PowerShell answered {answer.returncode} and nothing else"
@@ -71,7 +71,7 @@ def query_cards(run: Callable[..., Any] = subprocess.run) -> tuple[tuple[PciCard
     try:
         return parse_cards(json.loads(text))
     except (ValueError, AttributeError) as error:
-        raise LocationUnavailable(f"Windows' answer about the cards could not be read ({error}): {text[:200]}") from error
+        raise LocationUnavailable(f"Windows' answer about the cards could not be read ({error}): {text[:200]}")
 
 
 __all__ = ["TIMEOUT_SECONDS", "parse_cards", "query_cards"]

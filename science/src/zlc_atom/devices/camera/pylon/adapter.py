@@ -224,7 +224,7 @@ class PylonCameraAdapter:
             if _held_elsewhere(factory, devices[0]):
                 from zlc_plugin import DeviceHeld  # noqa: PLC0415 -- the plugin SDK, only on this path
 
-                raise DeviceHeld(f"Basler camera {self.config.serial!r} is open in another client: {error}") from error
+                raise DeviceHeld(f"Basler camera {self.config.serial!r} is open in another client: {error}")
             raise
 
     def device_info(self) -> dict[str, object]:

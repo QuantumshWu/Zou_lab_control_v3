@@ -272,7 +272,10 @@ class _RemoteTraceback(str):
 def words(error: BaseException, *, named: bool = False) -> str:
     """All that ``error`` says, for whoever reads it: its own words, its notes, the errors it is a group of and the
     one it was raised from, each with all that says in turn, a line each.  ``named``: beginning with its type, as
-    every error within it does, and a ``KeyError``, whose words are its key alone."""
+    every error within it does, and a ``KeyError``, whose words are its key alone.
+
+    A sentence that gives another error's words itself is raised plainly, not ``from`` that error, or they stand
+    here twice; the traceback has that error either way."""
 
     said: list[str] = []
     seen: list[BaseException] = []

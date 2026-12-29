@@ -62,7 +62,7 @@ def parse_shape_text(data: bytes) -> tuple[tuple[float, ...], tuple[int, ...] | 
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as error:
-        raise ValueError(f"the shape file is not UTF-8 text ({error})") from error
+        raise ValueError(f"the shape file is not UTF-8 text ({error})")
     amplitudes: list[float] = []
     phases: list[int] = []
     for number, line in enumerate(text.splitlines(), start=1):

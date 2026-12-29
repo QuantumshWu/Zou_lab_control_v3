@@ -287,7 +287,7 @@ class AddressingCard:
                     self.store.save(config)
                 except Exception as error:
                     raise RuntimeError(f"written to the card, but not saved ({self.store.path}: {error}); the next open "
-                                       "writes back the configuration saved before") from error
+                                       "writes back the configuration saved before")
             self.saved, self._saved_card = config, self.on_card
             self.restore_note = ""
             _LOG.info("WRITTEN card=%s digest=%s awg0=%d segments awg1=%d segments", self.card_text,

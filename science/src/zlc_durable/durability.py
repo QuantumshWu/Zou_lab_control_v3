@@ -78,7 +78,7 @@ def _flush_published(directory: Path, published: Path) -> None:
         raise DirectoryDurabilityError(
             f"{published} is published and visible, but its directory entry could not be made crash-durable: {error}",
             published=published,
-        ) from error
+        )
 
 
 def atomic_write_file(target: str | os.PathLike[str], writer: Callable[[BinaryIO], None]) -> Path:

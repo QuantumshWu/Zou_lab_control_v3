@@ -401,7 +401,7 @@ def _parse_metadata(text: str) -> Any:
             parse_float=_finite_float,
         )
     except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid figure metadata JSON: {exc}") from exc
+        raise ValueError(f"invalid figure metadata JSON: {exc}")
 
 
 def _parse_lineage(raw: bytes) -> Any:

@@ -93,7 +93,8 @@ class SerialOpenWording(unittest.TestCase):
             open_serial_port('COM3', 9600)
         with self.assertRaises(SerialPortError) as again:
             raise_remote(error_payload(raised.exception))
-        self.assertEqual(str(again.exception), error_payload(raised.exception)['message'])
+        # The words the open failed with stand in it once, there and here.
+        self.assertEqual([error_payload(raised.exception)['message'], str(again.exception)], [str(raised.exception)] * 2)
 
     def test_every_device_open_says_it_so(self):
         opens = {

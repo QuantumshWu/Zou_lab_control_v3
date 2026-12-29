@@ -49,7 +49,7 @@ def bind_exclusive(sock: socket.socket, address: tuple[str, int]) -> None:
             error.errno,
             f"port {address[1]} is taken: another server on this machine already "
             f"listens on it, or the system reserves it ({error.strerror})",
-        ) from error
+        )
 
 
 def is_loopback_host(host: str) -> bool:

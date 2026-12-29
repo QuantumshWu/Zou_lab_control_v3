@@ -3303,7 +3303,7 @@ def _rearrangement_cuda_imports():
 
         raise RuntimeError(f"Cannot import CuPy/CUDA libraries with Python {sys.executable}: "
                            f"{type(error).__name__}: {error}. Run installation.exe (SLM GPU) "
-                           "for this product/interpreter, or install zou-lab-control[slm-gpu] using this interpreter.") from error
+                           "for this product/interpreter, or install zou-lab-control[slm-gpu] using this interpreter.")
     return cp, cublas, load_nvidia_dynamic_lib
 
 

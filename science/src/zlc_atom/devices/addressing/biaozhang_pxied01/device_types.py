@@ -132,7 +132,7 @@ def _factory(key: str, values: Mapping[str, Any]):
         # Only a failure asks Windows: the driver check never runs on a card that opens.
         from .diagnose import driver_diagnosis
 
-        raise CardOpenFailed(f"{error}\n{driver_diagnosis()}") from error
+        raise CardOpenFailed(f"{error}\n{driver_diagnosis()}")
 
 
 DEVICE_TYPES = (
