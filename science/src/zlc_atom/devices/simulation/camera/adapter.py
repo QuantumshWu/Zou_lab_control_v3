@@ -86,16 +86,10 @@ class VirtualCamera:
         self._exposure_seconds = float(self.config.exposure_seconds)
         self._roi_xywh = self._snapped_roi(self.config.roi_xywh)
         self._records = RecordQueue("virtual camera", join_timeout_seconds=2.0)
-        self._trigger_queue: deque[
-            tuple[
-                int,
-                np.ndarray | None,
-                float,
-                tuple[int, int, int, int],
-                str,
-                int,
-            ]
-        ] = deque()
+        #: The exposures begun and not read out yet: each one's ordinal, frame, end, settings session and epoch.
+        self._exposures: deque[tuple[int, np.ndarray, float, str, int]] = deque()
+        #: When the exposure begun last is over (``time.monotonic``).
+        self._exposed_until = float("-inf")
         self._expected_frames: int | None = None
         self._next_ordinal = 0
         self._worker: threading.Thread | None = None
@@ -270,7 +264,8 @@ class VirtualCamera:
             if self._worker is not None and self._worker.is_alive():
                 raise RuntimeError("previous virtual camera worker is still running")
             self._records.arm(expected, buffer_record_count=buffer_count)
-            self._trigger_queue.clear()
+            self._exposures.clear()
+            self._exposed_until = float("-inf")
             self._expected_frames = expected
             self._next_ordinal = 0
             self._terminal = None
@@ -299,49 +294,34 @@ class VirtualCamera:
                 raise
 
     def _produce(self, stop: threading.Event) -> None:
+        def ended() -> bool:
+            return stop.is_set() or not self._records.accepting
+
         try:
             while True:
                 with self._condition:
                     if self._free_running:
-                        if not self._records.accepting or stop.is_set():
+                        if ended():
                             break
                         exposure = self._exposure_seconds
                         roi = self._roi_xywh
                         settings_session_id = self._device_session_id
                         settings_epoch = self._settings_epoch
-                        deadline = time.monotonic() + exposure
-                        # The exposure is waited out with the lock let go (a
-                        # timed Condition wait would land on the timer's tick).
-                        self._condition.release()
-                        try:
-                            sleep_until(deadline, lambda: stop.is_set() or not self._records.accepting)
-                        finally:
-                            self._condition.acquire()
-                        if not self._records.accepting or stop.is_set():
-                            break
+                        until = time.monotonic() + exposure
                         ordinal = self._next_ordinal
                         self._next_ordinal += 1
                         provided = None
                     else:
-                        while (
-                            not self._trigger_queue
-                            and self._records.accepting
-                            and not stop.is_set()
-                        ):
+                        while not self._exposures and not ended():
                             self._condition.wait()
-                        if self._trigger_queue:
-                            (
-                                ordinal,
-                                provided,
-                                exposure,
-                                roi,
-                                settings_session_id,
-                                settings_epoch,
-                            ) = self._trigger_queue.popleft()
-                        elif not self._records.accepting or stop.is_set():
+                        if not self._exposures:
                             break
-                        else:
-                            continue
+                        ordinal, provided, until, settings_session_id, settings_epoch = self._exposures.popleft()
+                # A frame is read out when its exposure is over; a capture that ends before
+                # that has no such frame. (Waited out without the lock: a timed Condition
+                # wait would land on the timer's tick.)
+                if sleep_until(until, ended):
+                    break
                 if provided is None:
                     # The source renders the ROI alone (a frame costs its own pixels).
                     image = np.asarray(self._frame_source(exposure, roi))
@@ -356,7 +336,6 @@ class VirtualCamera:
                     np.clip(image, self._frame_limits.min, self._frame_limits.max,
                             out=buffer, casting="unsafe")
                 else:
-                    # The external producer's ROI was frozen at trigger time.
                     buffer = provided
                 with self._condition:
                     if not self._records.armed:
@@ -381,7 +360,7 @@ class VirtualCamera:
         except BaseException as error:
             with self._condition:
                 self._records.fail(error)
-                self._trigger_queue.clear()
+                self._exposures.clear()
                 self._condition.notify_all()
         finally:
             with self._condition:
@@ -390,29 +369,30 @@ class VirtualCamera:
                     self._worker_stop = None
                 self._condition.notify_all()
 
-    def trigger(
-        self,
-        count: int = 1,
-        *,
-        frame: np.ndarray | None = None,
-    ) -> None:
+    def exposing(self, at: float) -> bool:
+        """Whether the exposure begun last still runs at ``at`` (``time.monotonic``).
+
+        A sensor that is exposing does not see an edge: no frame comes of one
+        that arrives before its exposure is over (``working_point`` states the
+        interval it needs).
+        """
+
+        with self._condition:
+            return at < self._exposed_until
+
+    def expose(self, frame: np.ndarray, *, until: float) -> None:
+        """An external edge began an exposure: ``frame`` is what it sees, read out when it is over (``until``)."""
+
         if self._free_running:
             raise RuntimeError("free-running virtual camera does not accept triggers")
-        count = int(count)
-        if count <= 0:
-            raise ValueError("trigger count must be positive")
         with self._condition:
             if self._records.failure is not None:
                 raise self._records.failure
-            if not self._records.accepting or self._worker_stop is None or self._worker_stop.is_set():
-                return
-            if (
-                self._expected_frames is not None
-                and self._next_ordinal + count > self._expected_frames
-            ):
-                raise RuntimeError("virtual trigger count exceeds the finite arm")
+            if (not self._records.accepting or self._worker_stop is None or self._worker_stop.is_set()
+                    or self._next_ordinal == self._expected_frames):
+                return  # the capture has ended or is ending, or a finite one has begun all its frames
             outstanding = self._next_ordinal - self._records.produced_count + self._records.pending_count
-            if outstanding + count > self._records.capacity:
+            if outstanding + 1 > self._records.capacity:
                 error = RuntimeError(
                     f"virtual camera receive buffer overflow at trigger {self._next_ordinal} "
                     f"(capacity {self._records.capacity}, observed_at_ns={time.time_ns()}); "
@@ -421,33 +401,16 @@ class VirtualCamera:
                 self._records.fail(error)
                 self._condition.notify_all()
                 raise error
-            provided = None
-            if frame is not None:
-                image = np.asarray(frame)
-                _x, _y, width, height = self._roi_xywh
-                if image.shape != (height, width) or image.dtype.kind not in "iu":
-                    raise ValueError("virtual trigger frame must be an integer image of the camera's ROI")
-                provided = np.empty((height, width), dtype=self._frame_dtype)
-                np.clip(image, self._frame_limits.min, self._frame_limits.max,
-                        out=provided, casting="unsafe")
-            for _ in range(count):
-                ordinal = self._next_ordinal
-                self._next_ordinal += 1
-                self._trigger_queue.append(
-                    (
-                        ordinal,
-                        provided,
-                        self._exposure_seconds,
-                        self._roi_xywh,
-                        self._device_session_id,
-                        self._settings_epoch,
-                    )
-                )
-                if (
-                    self._expected_frames is not None
-                    and self._next_ordinal == self._expected_frames
-                ):
-                    break
+            image = np.asarray(frame)
+            _x, _y, width, height = self._roi_xywh
+            if image.shape != (height, width) or image.dtype.kind not in "iu":
+                raise ValueError("virtual trigger frame must be an integer image of the camera's ROI")
+            provided = np.empty((height, width), dtype=self._frame_dtype)
+            np.clip(image, self._frame_limits.min, self._frame_limits.max,
+                    out=provided, casting="unsafe")
+            self._exposures.append((self._next_ordinal, provided, until, self._device_session_id, self._settings_epoch))
+            self._next_ordinal += 1
+            self._exposed_until = until
             self._condition.notify_all()
 
     def read_frame_records(self, n: int, *, timeout: float, exact: bool) -> list[CameraFrameRecord]:
@@ -460,8 +423,8 @@ class VirtualCamera:
         The camera stays armed until the worker is joined: a worker that
         outlives the wait keeps the capture open, so the next finish waits
         for it again rather than reporting a stop that has not happened.  A
-        worker that died has ended -- its counts are exact and its trigger
-        queue is gone -- so its terminal is recorded and the failure raised.
+        worker that died has ended -- its counts are exact and its exposures
+        are gone -- so its terminal is recorded and the failure raised.
         """
 
         with self._condition:
@@ -481,7 +444,7 @@ class VirtualCamera:
             self._terminal = CameraCaptureTerminalRecord(
                 count,
                 True,
-                not self._records.pending_count and not self._trigger_queue,
+                not self._records.pending_count and not self._exposures,
                 True,
             )
             self._condition.notify_all()
@@ -505,7 +468,7 @@ class VirtualCamera:
             if not self.capture_state():
                 with self._condition:
                     self._records.close()
-                    self._trigger_queue.clear()
+                    self._exposures.clear()
                     self._clip_buffer = None
                     self._condition.notify_all()
 

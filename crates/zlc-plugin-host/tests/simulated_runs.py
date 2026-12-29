@@ -44,8 +44,9 @@ class Pulse:
 
     ``frames`` is one entry per camera window a run plays: an API field id (the probe lasts that
     field's value) or a number of seconds. A run opens with ``lead_seconds`` of cooling and loading;
-    each window is followed by its entry of ``gaps`` (the camera's readout by default). ``periods``
-    name the windows, in order, for ``timing``."""
+    each window is followed by its entry of ``gaps`` (the camera's readout by default): the next one must
+    come after the camera's exposure, or it makes no frame. ``periods`` name the windows, in order, for
+    ``timing``."""
 
     path: str
     frames: tuple[object, ...]
@@ -358,14 +359,15 @@ class Bench:
 
     def calibration(self, *, repeats):
         """The calibration task over this bench, built as its Logic row builds it: three windows a
-        run (reference 20 ms, readout 5 ms, reference 20 ms), ``repeats`` runs."""
+        run (reference 20 ms, readout 5 ms, reference 20 ms), ``repeats`` runs. The camera exposes the
+        longest of them for each, so the readout's window leaves it that time before the next."""
 
         from zlc_atom.nodes.calibration.logic_node import CALIBRATION_SCHEMA, LOGIC_NODE
 
         fields = ("duration:reference_before", "duration:readout", "duration:reference_after")
         pulse = self.pulse(Pulse("C:/pulses/calibration.json", fields, api_fields=tuple(
             {"field_id": field, "label": field.partition(":")[2], "kind": "duration", "unit": "s", "value": value}
-            for field, value in zip(fields, (0.02, 0.005, 0.02)))))
+            for field, value in zip(fields, (0.02, 0.005, 0.02))), gaps=(0.004, 0.019, 0.004)))
         values = {field.name: field.default for field in CALIBRATION_SCHEMA.fields}
         values.update(pulse_template="calibration.json", repeats=int(repeats), reference_before_field=fields[0],
                       readout_field=fields[1], reference_after_field=fields[2])

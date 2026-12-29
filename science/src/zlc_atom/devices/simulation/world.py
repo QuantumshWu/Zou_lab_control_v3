@@ -1032,16 +1032,17 @@ class SimulationWorld:
         self,
         timeline: Mapping[str, Any],
         *,
+        started_at: float,
         camera_channel: str = "emCCD",
-        started_at: float | None = None,
         stop_event: threading.Event | None = None,
     ) -> None:
-        """Play one Pulse run; a sequencer clock anchor paces its physical events.
+        """Play one Pulse run from ``started_at`` (``time.monotonic``), which paces its physical events.
 
         ``timeline`` is what the compiler says that run IS (:func:`run_timeline`
         names its grammar): its clock, its duration, the high windows of the
-        lanes the world acts on, and each DAC bus's actions. Direct numerical
-        callers omit the anchor and evaluate the same timeline immediately.
+        lanes the world acts on, and each DAC bus's actions. A camera's exposure
+        is the camera's own: it may outlast the run, and the next run's edges
+        that come before its end are lost, as on a real sensor.
         All wall waits happen outside _lock.
         """
 
@@ -1076,39 +1077,23 @@ class SimulationWorld:
 
         cooling_rises = {start for start, _end in cooling}
         release_ends = {end: start for start, end in trap_off}
-        cameras_by_tick: dict[int, list[tuple[int, int]]] = {}
-        for start_tick, end_tick in camera_windows:
-            cameras_by_tick.setdefault(start_tick, []).append(
-                (start_tick, end_tick)
-            )
-        event_ticks = sorted(
-            cooling_rises | set(release_ends) | set(cameras_by_tick)
-        )
+        camera_edges = {start for start, _end in camera_windows}
+        event_ticks = sorted(cooling_rises | set(release_ends) | camera_edges)
         dac_at_events = _dac_values_at_ticks(timeline["buses"], event_ticks)
+
+        def when(tick):
+            return started_at + tick / clock
 
         def wait_until(tick):
             if stop_event is not None and stop_event.is_set():
                 return True
-            if started_at is None:
-                return False
-            return sleep_until(started_at + float(tick) / clock,
-                               (lambda: False) if stop_event is None else stop_event.is_set)
-
-        pending_frames = []
-
-        def deliver_before(tick):
-            while pending_frames and pending_frames[0][0] <= tick:
-                finished, device, frame = pending_frames.pop(0)
-                if wait_until(finished):
-                    return False
-                device.trigger(1, frame=frame)
-            return True
+            return sleep_until(when(tick), (lambda: False) if stop_event is None else stop_event.is_set)
 
         with self._lock:
             self._ensure_slm_propagation()
             self._fire_count += 1
         for tick, dac_values in zip(event_ticks, dac_at_events, strict=True):
-            if not deliver_before(tick) or wait_until(tick):
+            if wait_until(tick):
                 return
             with self._lock:
                 self._ensure_slm_propagation()
@@ -1122,41 +1107,25 @@ class SimulationWorld:
                     if any(start <= tick < end for start, end in trap):
                         self._load_shot()
 
-                for start_tick, end_tick in cameras_by_tick.get(tick, ()):
-                    start = float(start_tick)
-                    shot_occupancy = np.array(self._occupancy, copy=True)
+                if tick in camera_edges:
                     for device in tuple(self._cameras):
-                        if not device.capture_state():
+                        if not device.capture_state() or device.exposing(when(tick)):
                             continue
                         point = device.working_point()
-                        configured = float(point.exposure_seconds)
-                        # An external rising edge starts the camera's authored
-                        # integration; a free-running camera remains bounded by
-                        # the high window that was actually played.
-                        free_running = point.acquisition_mode == "FREE_RUNNING"
-                        exposure = (
-                            min(configured, (end_tick - start_tick) / clock)
-                            if free_running
-                            else configured
-                        )
-                        integration_end = start + exposure * clock
-                        probe_seconds = (
-                            _overlap_ticks(start, integration_end, probe) / clock
-                        )
+                        # The edge starts the camera's authored integration, in the
+                        # board's ticks: an edge at its very end finds it over.
+                        integration_end = tick + max(1, round(float(point.exposure_seconds) * clock))
                         roi_y, roi_x = point.roi_origin_yx
                         roi_height, roi_width = point.roi_shape_yx
+                        # The exposure's scene is frozen at its rising edge.
                         frame = self.render_frame(
-                            exposure_seconds=exposure,
-                            probe_seconds=probe_seconds,
-                            occupancy=shot_occupancy,
+                            exposure_seconds=(integration_end - tick) / clock,
+                            probe_seconds=_overlap_ticks(tick, integration_end, probe) / clock,
                             roi_xywh=(roi_x, roi_y, roi_width, roi_height),
                         )
-                        # Freeze the exposure's scene at its rising edge, then
-                        # make it available only after its integration time.
-                        pending_frames.append((integration_end, device, frame))
-                pending_frames.sort(key=lambda item: item[0])
+                        device.expose(frame, until=when(integration_end))
 
-        if not deliver_before(float("inf")) or wait_until(duration_ticks):
+        if wait_until(duration_ticks):
             return
         with self._lock:
             self._dac_values.update(

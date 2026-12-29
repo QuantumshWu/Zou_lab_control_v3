@@ -128,7 +128,8 @@ DEVICE_TYPES = (
         description=(
             "Simulated qCMOS over the simulated trap array: a frame per trigger the "
             "simulated pulse board fires on its camera channel, in counts with the "
-            "world's offset and electrons per count."
+            "world's offset and electrons per count. A trigger that comes before the "
+            "last exposure is over makes no frame, as on a real sensor."
         ),
         simulation=True,
     ),

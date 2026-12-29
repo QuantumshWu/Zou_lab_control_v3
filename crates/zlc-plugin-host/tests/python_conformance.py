@@ -408,7 +408,7 @@ def _feedback(stage, calibrated):
 
     def build(bench, folder):
         science = bench.science_context(folder / "context.npz")
-        pulse = bench.pulse(simulated_runs.Pulse("C:/pulses/feedback.json", (0.005,)))
+        pulse = bench.pulse(simulated_runs.Pulse("C:/pulses/feedback.json", (0.005,), gaps=(0.019,)))
         task = SlmFeedbackTask(
             camera=bench.camera, camera_key="camera", slm=bench.slm, slm_key="slm", sequencer_key="sequencer",
             calibration=calibration.calibration, calibration_path=calibration.artifact_path,
