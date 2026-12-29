@@ -783,8 +783,10 @@ class AlignedCapture:
         self._told: Mapping[str, object] | None = None
         self._play: tuple[int, int] | None = None
         self._alignment: TriggerAlignment[CameraFrameRecord] | None = None
-        #: When the last frame of the play in hand was received (ns), for a shot whose end never comes.
-        self._last_frame_ns: int | None = None
+        #: When the board told that it plays no more (ns; None while it plays), and when the last frame of the
+        #: play in hand was received (ns): for a play's last shot whose last frames never come.
+        self._over_ns: int | None = None
+        self._last_frame_ns = 0
         self.published = 0
         self.incomplete = 0
         self.dropped = 0
@@ -806,6 +808,7 @@ class AlignedCapture:
             return records
         self._told = answer
         schedule = TriggerSchedule.from_answer(answer)
+        self._over_ns = None if schedule.playing else time_ns()
         fired = schedule.command_id is not None and schedule.state in ("playing", "done", "stopped")
         play = (int(schedule.command_id), schedule.sent_us) if fired else None
         if play == self._play:
@@ -836,7 +839,7 @@ class AlignedCapture:
         """The play in hand is over: its whole shots are out; the one it stopped in the middle of is no shot."""
 
         alignment, self._alignment = self._alignment, None
-        self._last_frame_ns = None
+        self._last_frame_ns = 0
         if alignment is None:
             return
         for found in alignment.flush():
@@ -855,11 +858,12 @@ class AlignedCapture:
         records = self.node.read_records(16, timeout=_CANCEL_RESPONSE_SECONDS, exact=False, group_size=1)
         for record in self._follow_board(records):
             self._accept(record)
-        # A shot whose last frames never come is over once its own length has passed since its last frame.
+        # That a shot's last frames never came, a later frame shows, however late this computer reads it. A
+        # play's last shot has none after it: it is over once its own length has passed since its last frame
+        # and since the board told that it plays no more.
         alignment = self._alignment
-        if alignment is not None and self._last_frame_ns is not None and alignment.overdue_after is not None \
-                and (time_ns() - self._last_frame_ns) / 1e9 > alignment.overdue_after:
-            self._last_frame_ns = None
+        if alignment is not None and self._over_ns is not None and alignment.overdue_after is not None \
+                and (time_ns() - max(self._over_ns, self._last_frame_ns)) / 1e9 > alignment.overdue_after:
             self._take(alignment.flush())
 
     def _accept(self, record: CameraFrameRecord) -> None:

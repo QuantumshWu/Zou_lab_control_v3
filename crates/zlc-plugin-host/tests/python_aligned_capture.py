@@ -109,16 +109,33 @@ class AlignedCapture(unittest.TestCase):
         self.assertEqual(bench.capture.dropped, 2)
         self.assertEqual([item[0] for item in bench.published], [(2, 3, 4), (5, 6, 7)])
 
-    def test_a_shot_whose_last_frames_never_come_is_published_once_its_length_has_passed(self):
+    def test_a_late_computer_takes_no_frame_for_missing_while_the_board_plays(self):
         bench = Bench()
         bench.board = answer(1, "playing", command_id=1, sent_us=ARMED + 1)
-        first = frame(0, RISING[0])
-        received = first.host_received_at_ns // 1000
-        bench.poll(first, now_us=received + 1000)
-        bench.poll(now_us=received + round(SHOT * 0.9e6))
-        self.assertEqual(bench.published, [], "still inside the shot")
-        bench.poll(now_us=received + round(SHOT * 1.1e6))
-        self.assertEqual(bench.published, [((0, 0, 0), (True, False, False), {"frames_missing": [1, 2]})])
+        late = ARMED + round(20 * SHOT * 1e6)
+        bench.poll(frame(0, RISING[0]), now_us=ARMED + 2_000_000)
+        bench.poll(now_us=late)
+        bench.poll(frame(1, RISING[1], host_us=late), frame(2, RISING[2], host_us=late), now_us=late)
+        self.assertEqual(bench.published, [((0, 1, 2), (True, True, True), None)])
+        self.assertEqual((bench.capture.dropped, bench.capture.incomplete), (0, 0))
+
+    def test_a_plays_last_shot_is_published_without_the_frames_that_never_come(self):
+        shot, began = round(SHOT * 1e6), ARMED + 2_000_000
+        playing, done = (answer(revision, state, command_id=1, sent_us=ARMED + 1, run_repeats=1) for revision, state in ((1, "playing"), (2, "done")))
+        # What the board has told when the shot's first frame is read, and when it is read: the board may be done
+        # after the frame, before it, or before this capture heard of the play at all.
+        for told, read, over in (([playing], began, began + 3 * shot), ([playing, done], began + 3 * shot, began), ([done], began, began)):
+            bench = Bench()
+            for bench.board in told:
+                bench.poll(now_us=began)
+            bench.poll(frame(0, RISING[0], host_us=read), now_us=read)
+            bench.board = done
+            bench.poll(now_us=over)
+            last = max(read, over)
+            bench.poll(now_us=last + round(0.9 * shot))
+            self.assertEqual(bench.published, [], "its last frames may still be on their way")
+            bench.poll(now_us=last + round(1.1 * shot))
+            self.assertEqual(bench.published, [((0, 0, 0), (True, False, False), {"frames_missing": [1, 2]})])
 
     def test_a_pulse_with_another_cycle_size_is_refused(self):
         bench = Bench()
