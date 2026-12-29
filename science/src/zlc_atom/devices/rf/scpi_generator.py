@@ -201,7 +201,7 @@ def _resolved(asked: float, unit: str) -> float:
 def _shifted(values: Sequence[float], source: str, target: str) -> list[float]:
     """The numbers in another prefix of their unit."""
 
-    return [float(DEFAULT_UNITS.convert_decimal(value, source, target)) for value in values]
+    return [float(value) for value in DEFAULT_UNITS.convert_decimals(values, source, target)]
 
 
 class ScpiGeneratorRfSource(RfSourceBase):
@@ -588,7 +588,7 @@ class ScpiGeneratorRfSource(RfSourceBase):
     def _convert_amplitudes(self, channel: str, values: Sequence[float], source: str, target: str) -> list[float]:
         """Convert with the channel's load/waveform; prefixes never visit dBm."""
         source_native, target_native = self._native_unit(source), self._native_unit(target)
-        if source == target:
+        if source == target or not values:
             return [float(value) for value in values]
         source_family, _ = DEFAULT_UNITS.family_and_prefix(source)
         target_family, _ = DEFAULT_UNITS.family_and_prefix(target)
@@ -646,8 +646,8 @@ class ScpiGeneratorRfSource(RfSourceBase):
             limits = None if any(edge not in held for edge in _AMPLITUDE_LIMITS) else self._instrument_limits(tuple(
                 self._convert_amplitudes(channel, [held[edge] for edge in _AMPLITUDE_LIMITS], standing_unit, target)
             ), name=str(name), unit=target)
-            policy = tuple(None if edge is None else self._convert_amplitude(channel, edge, "dBm", target)
-                           for edge in self._power_bounds)
+            edges = iter(self._convert_amplitudes(channel, [edge for edge in self._power_bounds if edge is not None], "dBm", target))
+            policy = tuple(None if edge is None else next(edges) for edge in self._power_bounds)
             low, high = (policy if limits is None else
                          self._effective_range(policy, limits, name=str(name), unit=target))
             return TunableField(

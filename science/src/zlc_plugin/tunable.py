@@ -13,7 +13,7 @@ adapter's own answer when it has one, else its quartet's reads.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -35,15 +35,17 @@ def is_tunable(device: object) -> bool:
     return all(callable(getattr(device, name, None)) for name in TUNABLE)
 
 
-def _converted(value: Any, source: str, target: str) -> float:
-    """One device value between units, by the registry's own conversion.
+def _converted(values: Sequence[Any], source: str, target: str) -> list[float | None]:
+    """A device's numbers between units, by the registry's own conversion, all in one question
+    of the core; None where there is none.
 
     The same conversion the forms show a value through: exact decimal
     shifts within a unit family, and never a reading of typed text, where
     a bare prefix letter or a float32's short spelling would decide it.
     """
 
-    return float(DEFAULT_UNITS.convert_decimal(value, source, target))
+    converted = iter(DEFAULT_UNITS.convert_decimals([value for value in values if value is not None], source, target))
+    return [None if value is None else float(next(converted)) for value in values]
 
 
 def refresh_tunable_fields(device: Any, within: float | None = None) -> tuple[Any, ...]:
@@ -84,7 +86,7 @@ def convert_step(step: float, source: str, target: str) -> float | None:
     linear = own_family == target_family or (
         isinstance(origin.conversion, Scaled) and isinstance(destination.conversion, Scaled)
     )
-    return _converted(step, source, target) if linear else None
+    return _converted((step,), source, target)[0] if linear else None
 
 
 def convert_tunable_field(field: Any, unit: str) -> Any:
@@ -98,21 +100,16 @@ def convert_tunable_field(field: Any, unit: str) -> Any:
     if target == source:
         return field
 
-    def converted(value):
-        return None if value is None else _converted(value, source, target)
-
-    step = None if field.metadata.step is None else convert_step(field.metadata.step, source, target)
+    metadata = field.metadata
+    step = None if metadata.step is None else convert_step(metadata.step, source, target)
+    default, minimum, maximum, current, *limits = _converted(
+        (metadata.default, metadata.minimum, metadata.maximum, field.current, *(field.device_limits or ())), source, target)
     return replace(
         field,
-        metadata=replace(field.metadata, unit=target,
-                         value_type="float" if field.metadata.value_type == "int" else field.metadata.value_type,
-                         default=converted(field.metadata.default),
-                         minimum=converted(field.metadata.minimum),
-                         maximum=converted(field.metadata.maximum),
-                         step=step),
-        current=converted(field.current),
-        device_limits=(None if field.device_limits is None
-                       else tuple(converted(value) for value in field.device_limits)),
+        metadata=replace(metadata, unit=target, value_type="float" if metadata.value_type == "int" else metadata.value_type,
+                         default=default, minimum=minimum, maximum=maximum, step=step),
+        current=current,
+        device_limits=None if field.device_limits is None else tuple(limits),
     )
 
 
@@ -128,11 +125,11 @@ def tune_in_unit(device: Any, name: str, value: Any, unit: str) -> Any:
     source = unit or target
     if source == target:
         return device.tune(name, value)
-    requested = _converted(value, source, target)
+    (requested,) = _converted((value,), source, target)
     if field.metadata.value_type == "int" and requested.is_integer():
         requested = int(requested)
     actual = device.tune(name, requested)
-    return _converted(actual, target, source)
+    return _converted((actual,), target, source)[0]
 
 
 def convert_tunable_value(device: Any, name: str, value: Any, source_unit: str, target_unit: str) -> Any:
@@ -142,9 +139,9 @@ def convert_tunable_value(device: Any, name: str, value: Any, source_unit: str, 
     native = getattr(device, "convert_tunable_value", None)
     if callable(native):
         return native(name, value, source_unit, target_unit)
-    if isinstance(value, (tuple, list)):
-        return tuple(_converted(item, source_unit or "1", target_unit or "1") for item in value)
-    return _converted(value, source_unit or "1", target_unit or "1")
+    several = isinstance(value, (tuple, list))
+    converted = _converted(value if several else (value,), source_unit or "1", target_unit or "1")
+    return tuple(converted) if several else converted[0]
 
 
 def reports_settings(device: Any) -> bool:
