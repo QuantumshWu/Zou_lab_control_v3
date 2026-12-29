@@ -2,7 +2,7 @@
 
 The virtual sequencer is the core's (the native memory twin and its playback
 clock). Every Pulse run it plays, it hands to this device as a timeline --
-``play_run(timeline)``, blocking for the run's physical duration -- and a SAFE
+``play_run(timeline, begins)``, blocking for the run's physical duration -- and a SAFE
 it performs ends with ``safe()``. The timeline grammar is the one
 ``SimulationWorld.fire`` reads::
 
@@ -45,15 +45,18 @@ class SimulationBoard:
         self._lock = threading.Lock()
         self._stop: threading.Event | None = None
 
-    def play_run(self, timeline: Mapping[str, Any]) -> dict[str, object]:
-        """Play one run from now; answers when its physical duration has passed or SAFE stopped it."""
+    def play_run(self, timeline: Mapping[str, Any], begins: int) -> dict[str, object]:
+        """Play one run from now; answers when its physical duration has passed or SAFE stopped it.
+
+        ``begins`` is when the board begins it, in ticks of the board's own clock.
+        """
 
         stop = threading.Event()
         with self._lock:
             self._stop = stop
         started = time.monotonic()
         try:
-            self._world.fire(timeline, camera_channel=self._camera_channel, started_at=started, stop_event=stop)
+            self._world.fire(timeline, begins=begins, camera_channel=self._camera_channel, started_at=started, stop_event=stop)
         finally:
             with self._lock:
                 if self._stop is stop:

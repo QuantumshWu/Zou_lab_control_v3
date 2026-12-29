@@ -1032,11 +1032,16 @@ class SimulationWorld:
         self,
         timeline: Mapping[str, Any],
         *,
+        begins: int,
         started_at: float,
         camera_channel: str = "emCCD",
         stop_event: threading.Event | None = None,
     ) -> None:
         """Play one Pulse run from ``started_at`` (``time.monotonic``), which paces its physical events.
+
+        ``begins`` is when the board begins it, in ticks of its own clock. A camera's exposures are
+        timed and stamped by that clock: the board plays one run after another without a gap, and
+        when this computer comes to play one says nothing of when its triggers rise.
 
         ``timeline`` is what the compiler says that run IS (:func:`run_timeline`
         names its grammar): its clock, its duration, the high windows of the
@@ -1084,6 +1089,9 @@ class SimulationWorld:
         def when(tick):
             return started_at + tick / clock
 
+        def on_board(tick):
+            return (begins + tick) / clock
+
         def wait_until(tick):
             if stop_event is not None and stop_event.is_set():
                 return True
@@ -1109,7 +1117,7 @@ class SimulationWorld:
 
                 if tick in camera_edges:
                     for device in tuple(self._cameras):
-                        if not device.capture_state() or device.exposing(when(tick)):
+                        if not device.capture_state() or device.exposing(on_board(tick)):
                             continue
                         point = device.working_point()
                         # The edge starts the camera's authored integration, in the
@@ -1123,7 +1131,8 @@ class SimulationWorld:
                             probe_seconds=_overlap_ticks(tick, integration_end, probe) / clock,
                             roi_xywh=(roi_x, roi_y, roi_width, roi_height),
                         )
-                        device.expose(frame, until=when(integration_end))
+                        device.expose(frame, at=on_board(tick), until=on_board(integration_end),
+                                      read_out=when(integration_end))
 
         if wait_until(duration_ticks):
             return

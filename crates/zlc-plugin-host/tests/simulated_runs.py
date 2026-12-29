@@ -144,7 +144,7 @@ class Core:
 
         def play():
             began = time.monotonic()
-            played = self.board.play_run(timeline)
+            played = self.board.play_run(timeline, round(began * CLOCK_HZ))
             status = "stopped" if played["stopped"] else "underflow" if fails else "done"
             self.reports[identity] = {"done": True, "status": status, "elapsed_seconds": time.monotonic() - began,
                                       "fault": FAULT if status == "underflow" else ""}

@@ -23,6 +23,9 @@ def run(*edges, seconds):
 
 
 class TriggerEdges(unittest.TestCase):
+    #: How much later than the board this computer comes to play each run after the first.
+    late = 0.0
+
     def setUp(self):
         self.world = SimulationWorld(SimulationWorldConfig(seed=0))
         self.camera = VirtualCamera(
@@ -35,10 +38,11 @@ class TriggerEdges(unittest.TestCase):
 
         self.camera.arm(wanted, source_group_sizes=None if wanted is None else (1,) * wanted,
                         buffer_frame_count=16, timeout=1.0)
-        start = time.monotonic()
+        begins = 0
         for played in runs:
-            self.world.fire(played, started_at=start)
-            start += played["duration_ticks"] / CLOCK_HZ
+            self.world.fire(played, begins=begins, started_at=time.monotonic())
+            begins += played["duration_ticks"]
+            time.sleep(self.late)
         time.sleep(waited)
         return self.camera.finish_record_capture().produced_count
 
@@ -49,6 +53,15 @@ class TriggerEdges(unittest.TestCase):
     def test_an_exposure_outlasts_the_run_that_started_it(self):
         # Edges at 1, 15, 29, 43, 57 and 71 ms: every second one comes while the camera exposes.
         self.assertEqual(self.frames(*[run(0.001, seconds=0.014)] * 6), 3)
+
+    def test_a_late_computer_changes_neither_the_frames_nor_their_times(self):
+        for late in (0.0, 0.03):
+            self.late = late
+            # Edges at 1, 25, 41, 65, 81 and 105 ms by the board: each second one 16 ms after the last.
+            self.assertEqual(self.frames(*[run(0.001, 0.025, seconds=0.04)] * 3), 4, late)
+            records = self.camera.read_frame_records(4, timeout=0.0, exact=True)
+            self.assertEqual([(record.timestamp_seconds, record.timestamp_microseconds) for record in records],
+                             [(0, 1_000), (0, 25_000), (0, 65_000), (0, 105_000)], late)
 
     def test_a_full_capture_takes_no_more_edges(self):
         self.assertEqual(self.frames(run(0.001, 0.031, 0.061, seconds=0.07), wanted=2), 2)

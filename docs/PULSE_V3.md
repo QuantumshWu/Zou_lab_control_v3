@@ -59,9 +59,11 @@ the virtual board or a remote pulse server). It is attached one of two ways, as 
   Offline), when no sequencer device is open (v2's standalone PulseGUI).
 
 The virtual board's world is line D's `simulation.board` device (simulation group):
-every played run is handed to its `play_run(timeline)` (`board::run_timeline`, the
-grammar of D's `SimulationWorld.fire`), and a SAFE calls its `safe()`. Without one
-the virtual board still plays at wall time.
+every played run is handed to its `play_run(timeline, begins)` (`board::run_timeline`, the
+grammar of D's `SimulationWorld.fire`; `begins`, when the board begins the run, in ticks of its
+own clock), and a SAFE calls its `safe()`. Without one the virtual board still plays at wall time.
+By the board's clock one run follows another without a gap, as on the FPGA; this computer may
+come to play it later. The virtual site camera stamps its frames by the board's clock.
 
 Run claims: a plugin run's board commands (`pulse_run`, `pulse_wait_done`,
 `pulse_stop`, `pulse_estimate`, `pulse_describe`, `pulse_schedule`) are answered

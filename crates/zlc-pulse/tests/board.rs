@@ -27,11 +27,12 @@ fn run_document(board: &Arc<Board>, document: &Path, values: &ApiValues, scan: O
 fn pulses() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("pulses") }
 
 #[derive(Default)]
-struct Recorder { runs: Mutex<Vec<Json>>, safes: Mutex<u32> }
+struct Recorder { runs: Mutex<Vec<Json>>, begins: Mutex<Vec<u64>>, safes: Mutex<u32> }
 
 impl World for Recorder {
-    fn play_run(&self, timeline: &Json, stop: &Arc<Event>) -> zlc_pulse::Result<()> {
+    fn play_run(&self, timeline: &Json, begins: u64, stop: &Arc<Event>) -> zlc_pulse::Result<()> {
         self.runs.lock().unwrap().push(timeline.clone());
+        self.begins.lock().unwrap().push(begins);
         // The world paces itself: it answers when the run has played.
         let ticks = timeline.get("duration_ticks").and_then(Json::as_int).unwrap() as f64;
         let clock = timeline.get("clock_hz").and_then(Json::as_f64).unwrap();
@@ -85,12 +86,15 @@ fn the_virtual_board_plays_each_run_into_its_world_at_wall_time() {
     assert_eq!(runs, 2, "one timeline per run");
     let ticks = world.runs.lock().unwrap()[0].get("duration_ticks").and_then(Json::as_int).unwrap() as f64;
     assert!(elapsed >= 2.0 * ticks / 50e6, "two runs take their physical time: {elapsed} s");
+    let begins = world.begins.lock().unwrap().clone();
+    assert_eq!(begins[1] - begins[0], ticks as u64, "on the board one run follows the other without a gap");
     assert!(board.safe().unwrap().stable());
 
     // Run until Stop: SAFE ends the run being played and tells the world.
     let receipt = run_document(&board, &document, &[], None, 0, 1).unwrap();
     let command_id = receipt.get("command_id").and_then(Json::as_int).unwrap() as u32;
     std::thread::sleep(Duration::from_millis(150));
+    assert!(world.begins.lock().unwrap()[2] >= begins[1] + ticks as u64, "the next play begins after this one");
     let stopping = Instant::now();
     assert!(board.safe().unwrap().stable());
     assert!(stopping.elapsed() < Duration::from_millis(500), "SAFE reached the run being played");
@@ -498,7 +502,7 @@ fn a_pulse_that_failed_is_over_once_its_board_is_safe() {
 #[test]
 fn a_pulse_its_world_fails_reports_why() {
     struct Broken;
-    impl World for Broken { fn play_run(&self, _timeline: &Json, _stop: &Arc<Event>) -> zlc_pulse::Result<()> { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, "the simulation is gone")) } }
+    impl World for Broken { fn play_run(&self, _timeline: &Json, _begins: u64, _stop: &Arc<Event>) -> zlc_pulse::Result<()> { Err(zlc_pulse::Error::new(zlc_pulse::Kind::Runtime, "the simulation is gone")) } }
     let board = Board::virtual_board(None).unwrap();
     board.set_world(Some(Arc::new(Broken)));
     let document = pulses().join("imaging_template.json");
