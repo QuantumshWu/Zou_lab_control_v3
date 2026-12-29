@@ -297,12 +297,12 @@ class TriggerAlignment(Generic[Frame]):
 
 
 def frame_time(record: Any) -> float:
-    """A frame's time on the clock that stamped it (s): the camera's own where it stamps frames."""
+    """A frame's time on its camera's own clock (s), of a camera that stamps its frames.
 
-    seconds, micro = getattr(record, "timestamp_seconds", None), getattr(record, "timestamp_microseconds", None)
-    if seconds is not None and micro is not None:
-        return int(seconds) + int(micro) / 1e6
-    return int(record.host_received_at_ns) / 1e9
+    When this computer received it is no stand-in: a busy one receives a frame any time later.
+    """
+
+    return record.timestamp_seconds + record.timestamp_microseconds / 1e6
 
 
 def shot_order(shots: Sequence[Shot[Any]]) -> list[int]:

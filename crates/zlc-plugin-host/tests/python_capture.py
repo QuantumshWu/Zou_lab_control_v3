@@ -186,6 +186,11 @@ class Capture(unittest.TestCase):
         self.assertEqual((facts["frames"], facts["ordinals"], facts["cycle_ends"], facts["reads"], facts["full_reads"]), (1000, [0, 999], 500, 10, 3))
         self.assertAlmostEqual(facts["camera_seconds"], .999)
         self.assertAlmostEqual(facts["longest_gap_ms"], 6.0)
+        # A camera that does not stamp its frames has no time of its own to say.
+        with mock.patch.object(measurement.journal, "note") as note:
+            tally.take([types.SimpleNamespace(source_ordinal=0, timestamp_seconds=None, host_received_at_ns=1)], full=False, cycle_ends=frozenset())
+            tally.say("camera", now=True)
+        self.assertNotIn("camera_seconds", note.call_args[1])
 
     def test_native_groups_and_terminal_evidence_distinguish_complete_and_partial_cycles(self):
         validate_group([4, 5], start=4, size=2)
