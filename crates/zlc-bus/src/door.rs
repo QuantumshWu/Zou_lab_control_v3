@@ -108,9 +108,9 @@ struct Desk { kind: Kind, number: u32, host: Arc<dyn Host>, operate: Arc<AtomicB
 #[derive(Deserialize)]
 struct Call { #[serde(default)] client: String, edition: Option<String>, tool: Option<String>, #[serde(default)] arguments: Map<String, Value> }
 
-/// What a caller that may only look is told when it asks for more.
-const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator decides that: in its Devices window under AI clients, \
-    or by --mcp-read-only when it is started.";
+/// What a caller that may only look is told: in the program's facts, and when it asks for more.
+const LOOK_ONLY: &str = "AI clients may only look at this ZLC now. Its operator decides that: May operate, in its Devices window under AI clients \
+    (--mcp-read-only starts ZLC with it off).";
 
 /// What a caller with the tools of another release is told where that shows: in the program's facts, and where it is
 /// refused what this program does not know. A client that was open over an update keeps the tools it began with.
@@ -121,11 +121,7 @@ impl Desk {
     fn answer(&self, line: &str) -> Value {
         let call: Call = match serde_json::from_str(line) { Ok(call) => call, Err(error) => return json!({"refused": format!("Not a call: {error}")}) };
         let note = call.edition.filter(|edition| edition != guide::edition()).map(|_| ANOTHER_RELEASE);
-        let Some(tool) = call.tool else {
-            let mut facts = self.facts();
-            if let Some(note) = note { facts["note"] = json!(note); }
-            return json!({"reply": facts});
-        };
+        let Some(tool) = call.tool else { return json!({"reply": self.facts(note)}) };
         match self.run(call.client, &tool, Value::Object(call.arguments), note) {
             Ok(output) => {
                 // A reply is an object, as the clients' protocol has it: what is not one (a list, a device command's
@@ -156,10 +152,13 @@ impl Desk {
     }
 
     /// Whether the program answers its callers can be told from these: calls in flight, and how long ago it answered one.
-    fn facts(&self) -> Value {
+    fn facts(&self, note: Option<&str>) -> Value {
+        let operate = self.operate.load(Ordering::Acquire);
         let mut facts = Map::from_iter([("experiment".to_owned(), json!(self.number)), ("kind".to_owned(), json!(self.kind.word())),
-            ("clients_may".to_owned(), json!(if self.operate.load(Ordering::Acquire) { "operate" } else { "look" })), ("calls_in_flight".to_owned(), json!(self.in_flight.load(Ordering::Acquire))),
+            ("clients_may".to_owned(), json!(if operate { "operate" } else { "look" })), ("calls_in_flight".to_owned(), json!(self.in_flight.load(Ordering::Acquire))),
             ("seconds_since_answer".to_owned(), json!(self.answered.lock().unwrap().map(|at| at.elapsed().as_secs_f64())))]);
+        let notes: Vec<&str> = (!operate).then_some(LOOK_ONLY).into_iter().chain(note).collect();
+        if !notes.is_empty() { facts.insert("note".to_owned(), json!(notes.join(" "))); }
         facts.extend(self.host.identity());
         Value::Object(facts)
     }
@@ -402,12 +401,15 @@ pub(crate) mod tests {
         }
         assert_eq!(refused(&lab, of("another", call("stop_node", json!({"node": "gone"})))), "No logic node");
         assert_eq!(lab.ask(&of(guide::edition(), json!({}))).unwrap()["reply"].get("note"), None);
-        // Whom it lets do what is as it stands at the call.
-        assert!(refused(&figure, call("stop_all", json!({}))).starts_with("stop_all changes the instrument. AI clients may only look"));
+        // Whom it lets do what is as it stands at the call, and one that may only look is told where that is changed.
+        assert_eq!(refused(&figure, call("stop_all", json!({}))), format!("stop_all changes the instrument. {LOOK_ONLY}"));
+        let facts = |asked: Value| { let facts = figure.ask(&asked).unwrap()["reply"].clone(); (facts["clients_may"].clone(), facts["note"].clone()) };
+        assert_eq!(facts(json!({})), (json!("look"), json!(LOOK_ONLY)));
+        assert_eq!(facts(of("another", json!({}))), (json!("look"), json!(format!("{LOOK_ONLY} {ANOTHER_RELEASE}"))));
         assert_eq!(figure.ask(&call("get_state", json!({}))).unwrap()["reply"]["tool"], "get_state");
         operate.store(true, Ordering::Release);
         assert_eq!(figure.ask(&call("stop_all", json!({}))).unwrap()["reply"]["tool"], "stop_all");
-        assert_eq!(figure.ask(&json!({})).unwrap()["reply"]["clients_may"], "operate");
+        assert_eq!(facts(json!({})), (json!("operate"), Value::Null));
         // A defect that ends a call is told as one, and the program answers on.
         assert!(refused(&lab, call("get_fit", json!({"panel": "p"}))).starts_with("ZLC failed on this get_fit"));
         assert_eq!(lab.ask(&json!({})).unwrap()["reply"]["calls_in_flight"], 0);
